@@ -48,9 +48,9 @@ Manifest format
     # Default GPUs_Capability (see "GPU attribute names" below).
     capability_attr: GPUs_Capability
 
-    # Catch-all image (innermost else of the selection); MUST be CPU-safe,
-    # since it is also used when no GPU capability is advertised.
+    # GPU selector's catch-all. Also used on CPU slots when cpu_image is absent.
     fallback: default
+    cpu_image: osdf:///igwn/staging/example/rift_cpu.sif
 
     containers:
       # Broadly-compatible image for older machines. On CVMFS: referenced in
@@ -98,6 +98,21 @@ Manifest format
 
 A starting manifest lives at :code:`containers/rift_container_family.yaml` in the
 source tree.
+
+For a split deployment, put the GPU worker variants in ``containers`` and
+point ``cpu_image`` at a RIFT runtime with the CPU worker entry points. CPU
+ILE, CIP and calibration workers use a literal image and no GPU capability
+condition. GPU CIP with a dedicated CPU image requires a separate GPU-capable
+``--cip-singularity-image``. If the shared-filesystem
+``--condor-containerize-nonworker`` mode is enabled, use a shared CPU image
+or provide an explicit shared CIP image. The access point can run the DAG
+builder in its own environment.
+
+Keep the worker executable paths and activation contract consistent across
+the CPU and GPU images. For images using an OCI entrypoint to activate their
+environment, expose executable wrappers that perform the same activation
+when HTCondor invokes the command directly. Stage each versioned SIF at a
+distinct path before adding it to the family.
 
 .. warning::
 

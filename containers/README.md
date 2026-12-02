@@ -318,3 +318,15 @@ expresses the equivalent build compatibility in `pixi.toml`. Runtime packages
 remain unpinned, so the canaries still detect new dependency incompatibilities.
 The jobs are non-blocking (advisory): they track upstream changes outside any PR
 author's control.
+
+To rebuild a single SIF in an existing family output directory, pass
+`--profile=LABEL` (repeatable). For example:
+
+```bash
+containers/build_family.sh --profile=modern --fakeroot ./container_family
+```
+
+The build renders every definition and the complete manifest stub so a
+selective rebuild still shows the full matrix. It invokes Apptainer only
+for the selected profiles. On publication, use a new versioned path for
+each changed SIF and retain the verified paths of the other family members.

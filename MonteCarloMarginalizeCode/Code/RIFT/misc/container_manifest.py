@@ -33,7 +33,8 @@ YAML schema
 
     version: 1
     capability_attr: GPUs_Capability   # machine ClassAd attr the ifThenElse tests
-    fallback: ancient                  # label used as the innermost else-branch
+    fallback: ancient                  # GPU selector's innermost else-branch
+    cpu_image: /cvmfs/.../rift_cpu.sif  # optional fixed image for CPU jobs
     containers:
       - label: ancient
         image: /cvmfs/.../rift_ancient_cuda11.sif   # in-place (CVMFS/local)
@@ -141,7 +142,7 @@ def _fmt_cap(value):
 def load_container_manifest(path):
     """Parse and validate a YAML container family manifest.
 
-    Returns a dict ``{capability_attr, fallback, containers}`` where
+    Returns a dict ``{capability_attr, fallback, cpu_image, containers}`` where
     ``containers`` is sorted by ``cuda_capability_min`` *descending* (containers
     with no min sort last).
 
@@ -278,11 +279,23 @@ def load_container_manifest(path):
             "the unconditional else-branch".format(path, fallback)
         )
 
+    cpu_image = data.get("cpu_image")
+    if cpu_image is not None and (
+        not isinstance(cpu_image, str)
+        or not cpu_image
+        or any(char.isspace() or char in ',\'"\\$' for char in cpu_image)
+        or is_container_manifest(cpu_image)
+    ):
+        raise ContainerManifestError(
+            f"Container manifest {path}: cpu_image must be a single image path or URL"
+        )
+
     capability_attr = data.get("capability_attr") or DEFAULT_CAPABILITY_ATTR
 
     return {
         "capability_attr": capability_attr,
         "fallback": fallback,
+        "cpu_image": cpu_image,
         "containers": containers,
     }
 
@@ -431,11 +444,12 @@ def build_container_image_select(manifest, request_gpu=True):
     cannot be selected this way and raises :class:`ContainerManifestError`.
 
     **Non-GPU jobs (``request_gpu=False``) collapse to a SINGLE fixed container**:
-    the plain ``fallback`` image (a literal ``container_image``, no ``$$()``).
+    the plain ``cpu_image`` (or ``fallback`` if omitted) as a literal
+    ``container_image``.
     A CPU-only job (e.g. CIP) matches a slot that advertises **no** GPU capability
     attribute, so a ``$$()`` capability expression has nothing to resolve against
     -- it fails to expand and HTCondor *holds the job*.  There is also nothing to
-    select between, so the CPU-safe fallback image is the right (and only) choice.
+    select between on that slot.
 
     The GPU-path ``$$()`` is NOT undefined-guarded: the GPU job that emits it MUST
     also add :func:`build_capability_defined_requirement` so it never matches a
@@ -443,13 +457,11 @@ def build_container_image_select(manifest, request_gpu=True):
     is unsafe -- it could be a Blackwell that hard-fails on the older fallback).
     The non-GPU case never reaches the ``$$()`` (it returns the literal fallback).
     """
-    by_label = {c["label"]: c for c in manifest["containers"]}
-    fb_image = by_label[manifest["fallback"]]["image"]
     if not request_gpu:
         # Single fixed container: no capability, no $$() -- a plain literal.  This is
         # the ordinary single-image path condor_submit handles correctly (it derives
         # ContainerImage as the basename, which is exactly right).
-        return fb_image
+        return _cpu_image(manifest)
     in_place = [c["label"] for c in manifest["containers"] if not _image_needs_transfer(c["image"])]
     if in_place:
         raise ContainerManifestError(
@@ -484,14 +496,21 @@ def build_capability_defined_requirement(manifest):
     return "TARGET.{attr} =!= undefined".format(attr=_capability_attr(manifest))
 
 
+def _cpu_image(manifest):
+    return manifest.get("cpu_image") or next(
+        entry["image"] for entry in manifest["containers"]
+        if entry["label"] == manifest["fallback"]
+    )
+
+
 def build_fallback_single_image(manifest):
     """For jobs that must use a SINGLE fixed container (no capability selection) --
     e.g. CPU-only CIP, which requests no GPU and so cannot resolve a
     ``$$()``/``ifThenElse`` capability selection (its matched slot advertises no
     capability attribute -> the selection holds the job).
 
-    Returns ``(runtime_path, transfer_url)`` for the manifest ``fallback`` (the
-    CPU-safe image):
+    Returns ``(runtime_path, transfer_url)`` for ``cpu_image`` when supplied,
+    otherwise for the manifest ``fallback``:
 
       * ``runtime_path`` -- what ``MY.SingularityImage`` / ``container_image``
         references: ``./<basename>`` for a transferred ``osdf://`` image, the path
@@ -500,7 +519,7 @@ def build_fallback_single_image(manifest):
       * ``transfer_url``  -- the ``osdf://`` URL to add to ``transfer_input_files``,
         or ``None`` if the image is referenced in place (CVMFS/local).
     """
-    fb_image = {c["label"]: c for c in manifest["containers"]}[manifest["fallback"]]["image"]
+    fb_image = _cpu_image(manifest)
     runtime_path = _image_runtime_path(fb_image)
     transfer_url = fb_image if _image_needs_transfer(fb_image) else None
     return runtime_path, transfer_url

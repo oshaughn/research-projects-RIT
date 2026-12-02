@@ -4,11 +4,12 @@
 # different GPU compute capabilities).
 #
 # Usage:
-#   containers/build_family.sh [--render-only] [--fakeroot] [--sandbox] \
+#   containers/build_family.sh [--render-only] [--profile=LABEL] [--fakeroot] [--sandbox] \
 #                              [other apptainer build flags] [OUTPUT_DIR]
 #
 #   --render-only   render the per-entry .def files but do NOT run apptainer
 #                   (useful on machines without apptainer, or in CI)
+#   --profile=LABEL build only the named profile (repeatable); render the whole matrix
 #   --fakeroot      pass --fakeroot to `apptainer build` (RECOMMENDED on shared
 #                   clusters such as CIT: avoids the unprivileged `proot` engine,
 #                   whose mksquashfs step fails. Needs /etc/subuid + /etc/subgid
@@ -34,10 +35,12 @@ TEMPLATE="${HERE}/rift_container.def.in"
 RENDER_ONLY=0
 SANDBOX=0
 BUILD_OPTS=()
+PROFILES=()
 OUTPUT_DIR="./container_family"
 for arg in "$@"; do
     case "$arg" in
         --render-only) RENDER_ONLY=1 ;;
+        --profile=*)   PROFILES+=("${arg#*=}") ;;
         --sandbox)     SANDBOX=1 ;;
         --fakeroot)    BUILD_OPTS+=(--fakeroot) ;;
         --*)           BUILD_OPTS+=("$arg") ;;   # passthrough to apptainer build
@@ -53,6 +56,20 @@ MATRIX=(
   "default|nvidia/cuda:11.8.0-runtime-ubuntu22.04|cupy-cuda11x|3.5|8.0"
   "modern|nvidia/cuda:12.4.1-runtime-ubuntu22.04|cupy-cuda12x|8.0|"
 )
+
+for profile in "${PROFILES[@]+${PROFILES[@]}}"; do
+    found=0
+    for row in "${MATRIX[@]}"; do
+        if [[ "${row%%|*}" == "$profile" ]]; then
+            found=1
+            break
+        fi
+    done
+    if [[ "$found" == 0 ]]; then
+        echo "Unknown build profile: $profile" >&2
+        exit 2
+    fi
+done
 
 # Workaround for unprivileged apptainer builds that fall back to the `proot`
 # engine (no usable user namespaces / setuid apptainer, common on shared
@@ -105,6 +122,18 @@ for row in "${MATRIX[@]}"; do
     if [ "${RENDER_ONLY}" -eq 1 ]; then
         echo "    (render-only) wrote ${rendered}"
         continue
+    fi
+    if [[ -n "${PROFILES[*]:-}" ]]; then
+        selected=0
+        for profile in "${PROFILES[@]}"; do
+            if [[ "$label" == "$profile" ]]; then
+                selected=1
+                break
+            fi
+        done
+        if [[ "$selected" == 0 ]]; then
+            continue
+        fi
     fi
     if ! command -v apptainer >/dev/null 2>&1; then
         echo "    apptainer not found; wrote ${rendered} (build skipped)" >&2

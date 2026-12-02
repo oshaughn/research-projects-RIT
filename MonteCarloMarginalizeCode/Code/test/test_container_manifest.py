@@ -943,3 +943,72 @@ def test_integration_profiles_effective_job_ad(tmp_path, monkeypatch, container_
         assert ad["RIFTILEExe"].startswith("ifThenElse(")
         if container_universe:
             assert "/" not in json.loads(ad["ContainerImage"])
+
+
+@pytest.mark.parametrize("bad_image", ['42', '""', '"a b"', '"a,b"', 'nested.yaml'])
+def test_invalid_cpu_image(tmp_path, bad_image):
+    manifest = _write(tmp_path, ALL_OSDF_MANIFEST + f"cpu_image: {bad_image}\n")
+    with pytest.raises(cm.ContainerManifestError, match="cpu_image"):
+        cm.load_container_manifest(manifest)
+
+
+@pytest.mark.parametrize("container_universe", [False, True])
+@pytest.mark.parametrize("role", ["ILE", "CIP", "CALPILOT", "Calib_reweight"])
+def test_dedicated_cpu_image_submit(tmp_path, monkeypatch, container_universe, role):
+    from RIFT.misc import dag_utils_generic as dag
+
+    cpu_image = "osdf:///igwn/sw/rift_cpu.sif"
+    manifest = _write(tmp_path, ALL_OSDF_MANIFEST + f"cpu_image: {cpu_image}\n")
+    parsed = cm.load_container_manifest(manifest)
+    assert cpu_image not in cm.build_transfer_input_expr(parsed)
+    assert "rift_cpu.sif" not in cm.build_container_image_select(parsed)
+    assert cm.build_require_gpus_floor(parsed) == "Capability >= 3.0"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("RIFT_CONTAINER_UNIVERSE", raising=False)
+    if container_universe:
+        monkeypatch.setenv("RIFT_CONTAINER_UNIVERSE", "1")
+
+    common = dict(tag=role, exe="/usr/bin/true", log_dir=str(tmp_path) + "/",
+                  use_singularity=True, singularity_image=manifest, transfer_files=[])
+    if role == "ILE":
+        job, sub = dag.write_ILE_sub_simple(cache_file="local.cache", arg_str="", **common)
+    elif role == "CIP":
+        job, sub = dag.write_CIP_sub(out_dir=str(tmp_path), arg_str="--no-plots", **common)
+        with pytest.raises(cm.ContainerManifestError, match="GPU CIP"):
+            dag.write_CIP_sub(out_dir=str(tmp_path), request_gpus=1, **common)
+    elif role == "CALPILOT":
+        job, sub = dag.write_calpilot_sub(
+            request_gpu=False, working_directory=str(tmp_path),
+            ile_args_file=str(tmp_path / "args_ile.txt"), **common
+        )
+    else:
+        job, _ = _make_calibration_job(tmp_path, monkeypatch, manifest, container_universe)
+        sub = job.get_sub_file()
+
+    job.add_condor_cmd("macroiteration", "0")
+    commands = _written_sub(job, sub)
+    assert "require_gpus" not in commands
+    assert "GPUs_Capability" not in commands.get("requirements", "")
+    transfers = commands.get("transfer_input_files", "")
+    assert "$$(" not in transfers
+    assert "rift_ancient" not in transfers and "rift_modern" not in transfers
+    if container_universe:
+        assert commands["container_image"] == cpu_image
+        assert cpu_image not in transfers
+    else:
+        assert commands["my.singularityimage"] == '"./rift_cpu.sif"'
+        assert transfers.count(cpu_image) == 1
+
+    submit = shutil.which("condor_submit")
+    if submit and container_universe:
+        ad_path = tmp_path / "effective.ad"
+        result = subprocess.run(
+            [submit, "-disable", "-dry-run", str(ad_path), str(sub)],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        ad = ad_path.read_text()
+        assert 'ContainerImage = "rift_cpu.sif"' in ad
+        transfers = next(line for line in ad.splitlines() if line.startswith("TransferInput ="))
+        assert cpu_image in transfers
+        assert "$$(" not in transfers

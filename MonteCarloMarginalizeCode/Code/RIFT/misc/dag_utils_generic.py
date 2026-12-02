@@ -2146,6 +2146,11 @@ def write_CIP_sub(tag='integrate', exe=None, input_net='all.net',output='output-
     if singularity_image and is_container_manifest(singularity_image):
         singularity_is_family = True
         _manifest = load_container_manifest(singularity_image)
+        if use_singularity and request_gpus and _manifest["cpu_image"]:
+            raise ContainerManifestError(
+                "GPU CIP requires an independent image via --cip-singularity-image "
+                "when the ILE family defines cpu_image"
+            )
         singularity_container_universe = bool(use_singularity and os.environ.get('RIFT_CONTAINER_UNIVERSE'))
         if singularity_container_universe:
             # container_image = the fallback image URL verbatim (container universe
@@ -2537,9 +2542,13 @@ def write_ILE_sub_simple(tag='integrate', exe=None, log_dir=None, use_eos=False,
                 "backend '{}' cannot provide it".format(current_backend_name()))
         if ile_profiles_defined and ile_profiles and not request_gpu:
             print(" WARNING: container family ILE profiles ignored for a job that requests no GPU ")
-        singularity_image_expr = build_singularity_image_expr(_manifest)
-        singularity_transfer_expr = build_transfer_input_expr(_manifest)
-        singularity_require_gpus_floor = build_require_gpus_floor(_manifest)
+        if request_gpu:
+            singularity_image_expr = build_singularity_image_expr(_manifest)
+            singularity_transfer_expr = build_transfer_input_expr(_manifest)
+            singularity_require_gpus_floor = build_require_gpus_floor(_manifest)
+        else:
+            cpu_runtime, singularity_transfer_expr = build_fallback_single_image(_manifest)
+            singularity_image_expr = f'"{cpu_runtime}"'
         # OSG-safe alternative (opt-in: RIFT_CONTAINER_UNIVERSE).  The execute-side
         # ifThenElse MY.SingularityImage below works on the CIT-local pool but
         # OSPool glidein pilots read SingularityImage as a LITERAL string and hold
@@ -2560,7 +2569,7 @@ def write_ILE_sub_simple(tag='integrate', exe=None, log_dir=None, use_eos=False,
             # node that detects the runtime GPU, fetches just that image, and
             # execs the real command under apptainer.  Keep this independent of
             # container universe, which is the preferred OSG path when enabled.
-            singularity_runtime_select = bool(use_singularity and os.environ.get('RIFT_CONTAINER_RUNTIME_SELECT'))
+            singularity_runtime_select = bool(use_singularity and request_gpu and os.environ.get('RIFT_CONTAINER_RUNTIME_SELECT'))
             if singularity_runtime_select and ile_profiles_active:
                 # The wrapper picks the image after the slot is carved, too late to
                 # choose request_memory.
@@ -3190,8 +3199,13 @@ def write_calpilot_sub(tag='calpilot', exe=None, log_dir=None, universe="vanilla
     if singularity_image and is_container_manifest(singularity_image):
         singularity_is_family = True
         _manifest = load_container_manifest(singularity_image)
-        singularity_image_expr = build_singularity_image_expr(_manifest)
-        singularity_require_gpus_floor = build_require_gpus_floor(_manifest)
+        if request_gpu:
+            singularity_image_expr = build_singularity_image_expr(_manifest)
+            singularity_require_gpus_floor = build_require_gpus_floor(_manifest)
+            transfer_image = build_transfer_input_expr(_manifest)
+        else:
+            cpu_runtime, transfer_image = build_fallback_single_image(_manifest)
+            singularity_image_expr = f'"{cpu_runtime}"'
         singularity_container_universe = bool(use_singularity and os.environ.get('RIFT_CONTAINER_UNIVERSE'))
         if singularity_container_universe:
             singularity_container_image_select = build_container_image_select(_manifest, request_gpu=request_gpu)
@@ -3200,9 +3214,8 @@ def write_calpilot_sub(tag='calpilot', exe=None, log_dir=None, universe="vanilla
         # too: its container_image selector names BASENAMES (it may not contain a '/',
         # or condor_submit truncates it), so the image arrives by file transfer.
         # (container universe requires use_singularity, which already implies on_osg)
-        _transfer_expr = build_transfer_input_expr(_manifest)
-        if on_osg and _transfer_expr and (request_gpu or not singularity_container_universe):
-            transfer_files += [_transfer_expr]
+        if on_osg and transfer_image and (request_gpu or not singularity_container_universe):
+            transfer_files += [transfer_image]
 
     if use_singularity:
         base = os.environ.get('SINGULARITY_BASE_EXE_DIR', '/usr/bin/')
