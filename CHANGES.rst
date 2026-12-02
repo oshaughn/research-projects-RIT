@@ -167,7 +167,7 @@ Development tree is rift_O4c.
     IDs and multiplicities alongside posterior XML and keeps branch-prior
     factors out of exported event likelihoods.
 
-Release candidate is rc15.
+Release is rc15.
 
 0.0.17.13
 ---------
