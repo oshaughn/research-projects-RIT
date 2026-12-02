@@ -1007,8 +1007,13 @@ def test_dedicated_cpu_image_submit(tmp_path, monkeypatch, container_universe, r
             capture_output=True, text=True, timeout=30,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        ad = ad_path.read_text()
-        assert 'ContainerImage = "rift_cpu.sif"' in ad
-        transfers = next(line for line in ad.splitlines() if line.startswith("TransferInput ="))
-        assert cpu_image in transfers
-        assert "$$(" not in transfers
+        ad = dict(
+            (key.strip(), value.strip())
+            for key, separator, value in (
+                line.partition("=") for line in ad_path.read_text().splitlines()
+            )
+            if separator
+        )
+        assert ad["ContainerImage"] == '"rift_cpu.sif"'
+        assert cpu_image in ad["TransferInput"]
+        assert "$$(" not in ad["TransferInput"]
