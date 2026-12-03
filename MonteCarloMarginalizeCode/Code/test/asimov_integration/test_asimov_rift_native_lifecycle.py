@@ -500,13 +500,16 @@ def test_capture_helper_rejects_swallowed_write_failure_with_stale_metadata(nati
         "unrelated": "preserve metadata outside capture receipt",
     }
 
+    capture_directories = []
+
     def failed_capture(directory):
-        assert Path(directory) == n.capture_dir
+        capture_directories.append(Path(directory))
         raise OSError("capture failed")
 
     monkeypatch.setattr(asimov.environment, "capture_and_save_environment", failed_capture)
     with pytest.raises(PipelineException, match="environment capture failed"):
         n.pipe._capture_build_environment()
+    assert capture_directories == [n.capture_dir]
     assert n.production.status == "stuck"
     assert n.production.meta["environment"] == {
         "unrelated": "preserve metadata outside capture receipt",
