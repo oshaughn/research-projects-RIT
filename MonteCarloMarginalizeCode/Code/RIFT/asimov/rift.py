@@ -4,6 +4,7 @@ import configparser
 import glob
 import os
 import re
+import stat
 import subprocess
 import shutil
 import tempfile
@@ -515,53 +516,108 @@ class Rift(Pipeline):
             ) from error
         return str(output)
 
-    def _capture_build_environment(self):
-        """Capture at the final location, and fail closed on ASIMOV 0.8 errors.
+    def _reserve_environment_stage(self):
+        """Reserve Asimov's project-local capture directory for this build."""
+        event = getattr(self.production.event, "name", None) or "project-analyses"
+        analysis = self.production.name
+        for name in (event, analysis):
+            if not name or name in (".", "..") or Path(name).name != name:
+                raise ValueError("Invalid event or analysis name for environment staging")
 
-        ASIMOV catches capture errors internally. Do not let stale ledger
-        metadata turn such an error into a successful build without provenance.
-        Older supported ASIMOV versions have a no-op base hook.
-        """
-        if callable(getattr(Pipeline, "_capture_environment", None)):
-            for name in ("environment.json", "environment-pip.txt", "environment-conda.txt"):
-                if os.path.lexists(os.path.join(self.production.rundir, name)):
-                    raise PipelineException(
-                        f"Refusing to replace build provenance: {name}",
-                        production=self.production.name,
-                    )
-            environment = self.production.meta.setdefault("environment", {})
-            environment.pop("files", None)
-            environment.pop("captured_at", None)
-            # ASIMOV caches package lists per process, including a timed-out
-            # pip freeze (None). Retry it rather than fail every later build.
-            try:
-                from asimov import environment as asimov_environment
-                cache = asimov_environment._PACKAGE_CACHE
-            except (ImportError, AttributeError):
-                cache = {}
-            for key, packages in list(cache.items()):
-                if packages.get("pip_packages") is None:
-                    del cache[key]
-        super().before_config(dryrun=False)
-        if callable(getattr(Pipeline, "_capture_environment", None)):
-            environment = self.production.meta.get("environment", {})
-            files = environment.get("files", {})
-            valid = (environment.get("captured_at") is True
-                     and any(key in files for key in ("pip", "conda"))
-                     and files.get("metadata") == os.path.join(
-                         self.production.rundir, "environment.json"))
-            for filename in files.values():
-                path = Path(filename)
-                valid = valid and (path.parent == Path(self.production.rundir)
-                                   and path.is_file() and not path.is_symlink()
-                                   and path.stat().st_size > 0)
-            if not valid:
-                self.production.status = "stuck"
+        root = Path(config.get("project", "root"))
+        relative = Path(".asimov", "environments", event, analysis)
+        directory = root / relative
+        if Path(super()._environment_dir()) != directory:
+            raise ValueError("Unexpected Asimov environment staging directory")
+
+        # The configured project root is the anchor. Below it, create one
+        # component at a time so mkdir never follows a project-local symlink.
+        parent = root
+        for name in relative.parts[:-1]:
+            parent /= name
+            parent.mkdir(exist_ok=True)
+            if not stat.S_ISDIR(parent.lstat().st_mode):
+                raise ValueError("Unsafe Asimov environment staging directory")
+
+        # Asimov opens its output files in write mode. Reserve the whole
+        # analysis directory atomically before handing it to the base hook.
+        directory.mkdir(mode=0o700)
+        return directory
+
+    def _capture_build_environment(self):
+        """Require fresh build provenance from the Asimov capture hook."""
+        capture_hook = super().before_config
+        if not callable(getattr(Pipeline, "_capture_environment", None)):
+            capture_hook(dryrun=False)
+            return
+
+        filenames = {"metadata": "environment.json", "pip": "environment-pip.txt",
+                     "conda": "environment-conda.txt"}
+        rundir = Path(self.production.rundir)
+        for name in filenames.values():
+            if os.path.lexists(rundir / name):
                 raise PipelineException(
-                    "RIFT workflow was generated but environment capture failed. "
-                    "Retaining partial output; retry with a fresh run directory.",
+                    f"Refusing to replace build provenance: {name}",
                     production=self.production.name,
                 )
+
+        environment = self.production.meta.setdefault("environment", {})
+        environment.pop("files", None)
+        environment.pop("captured_at", None)
+        staged = callable(getattr(Pipeline, "_environment_dir", None))
+        try:
+            run_identity = rundir.lstat()
+            if not stat.S_ISDIR(run_identity.st_mode):
+                raise ValueError("Unsafe analysis run directory")
+            directory = self._reserve_environment_stage() if staged else rundir
+            identity = directory.lstat() if staged else run_identity
+            if not stat.S_ISDIR(identity.st_mode):
+                raise ValueError("Unsafe Asimov environment staging directory")
+
+            # Asimov caches even a timed-out pip freeze. Allow a later build
+            # to retry it without discarding successful cached captures.
+            from asimov import environment as asimov_environment
+            cache = getattr(asimov_environment, "_PACKAGE_CACHE", {})
+            for key, packages in list(cache.items()):
+                if packages.get("pip_packages") is None:
+                    cache.pop(key, None)
+
+            capture_hook(dryrun=False)
+            receipt = self.production.meta.get("environment", {})
+            files = receipt.get("files", {})
+            current_directory = directory.lstat()
+            if not (receipt.get("captured_at") is True
+                    and isinstance(files, dict)
+                    and "metadata" in files
+                    and files.keys() & {"pip", "conda"}
+                    and files.keys() <= filenames.keys()
+                    and stat.S_ISDIR(current_directory.st_mode)
+                    and os.path.samestat(identity, current_directory)):
+                raise ValueError("Missing or invalid Asimov environment receipt")
+            for key, name in filenames.items():
+                path = directory / name
+                if key not in files:
+                    if os.path.lexists(path):
+                        raise ValueError("Unreported Asimov environment file")
+                    continue
+                if not isinstance(files[key], str) or files[key] != str(path):
+                    raise ValueError("Unexpected Asimov environment file path")
+                recorded = path.lstat()
+                if not (stat.S_ISREG(recorded.st_mode)
+                        and recorded.st_nlink == 1 and recorded.st_size > 0):
+                    raise ValueError("Invalid Asimov environment file")
+        except (OSError, ValueError, configparser.Error, ImportError) as error:
+            self.production.status = "stuck"
+            environment = self.production.meta.get("environment", {})
+            environment.pop("files", None)
+            environment.pop("captured_at", None)
+            retry = ("a fresh run directory and unused Asimov environment stage"
+                     if staged else "a fresh run directory")
+            raise PipelineException(
+                "RIFT workflow was generated but environment capture failed. "
+                f"Retaining partial output; retry with {retry}.",
+                production=self.production.name,
+            ) from error
 
     def _validate_builder_paths(self, ini):
         """Keep the native builder and deferred provenance on the same path."""
@@ -602,9 +658,8 @@ class Rift(Pipeline):
         - Find bilby ini file (needed for calmarg)
         - Find all-event priors and copy to production, overwriting
         """
-        # ASIMOV 0.8's base hook creates rundir for environment capture.
-        # The native builder must own its atomic mkdir, so defer that hook
-        # until a successful build instead of adopting an existing directory.
+        # Defer provenance until the native builder succeeds. Asimov 0.8.0
+        # also creates rundir during capture, which the builder must own.
         self._require_fresh_rundir(dryrun=dryrun)
 
         event = self.production.event
@@ -1004,9 +1059,8 @@ class Rift(Pipeline):
                         raise PipelineException(f"DAG file could not be created.\n{command}\n{out}\n\n{err}",
                             production=self.production.name,
                         )
-                    # Capture directly at the final location only after this
-                    # invocation succeeded at the builder's fresh-directory guard.
-                    # Never capture on a failed builder, even if a stale DAG exists.
+                    # Capture only after this invocation passed the builder's
+                    # fresh-directory guard and produced a DAG.
                     self._capture_build_environment()
                     if self.production.event.repository:
                         # with set_directory(os.path.abspath(self.production.rundir)):
