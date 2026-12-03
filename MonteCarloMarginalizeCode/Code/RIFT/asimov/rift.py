@@ -527,11 +527,11 @@ class Rift(Pipeline):
         root = Path(config.get("project", "root"))
         relative = Path(".asimov", "environments", event, analysis)
         directory = root / relative
-        if Path(super()._environment_dir()) != directory:
+        if Path(self._environment_dir()) != directory:
             raise ValueError("Unexpected Asimov environment staging directory")
 
-        # The configured project root is the anchor. Below it, create one
-        # component at a time so mkdir never follows a project-local symlink.
+        # The configured project root is the anchor. Check each existing
+        # directory below it before descending to the next component.
         parent = root
         for name in relative.parts[:-1]:
             parent /= name
@@ -561,9 +561,7 @@ class Rift(Pipeline):
                     production=self.production.name,
                 )
 
-        environment = self.production.meta.setdefault("environment", {})
-        environment.pop("files", None)
-        environment.pop("captured_at", None)
+        environment = None
         staged = callable(getattr(Pipeline, "_environment_dir", None))
         try:
             run_identity = rundir.lstat()
@@ -573,6 +571,11 @@ class Rift(Pipeline):
             identity = directory.lstat() if staged else run_identity
             if not stat.S_ISDIR(identity.st_mode):
                 raise ValueError("Unsafe Asimov environment staging directory")
+
+            # Preserve any prior receipt until this build owns its destination.
+            environment = self.production.meta.setdefault("environment", {})
+            environment.pop("files", None)
+            environment.pop("captured_at", None)
 
             # Asimov caches even a timed-out pip freeze. Allow a later build
             # to retry it without discarding successful cached captures.
@@ -606,11 +609,14 @@ class Rift(Pipeline):
                 if not (stat.S_ISREG(recorded.st_mode)
                         and recorded.st_nlink == 1 and recorded.st_size > 0):
                     raise ValueError("Invalid Asimov environment file")
+            if staged:
+                receipt["files"] = {key: os.path.abspath(filename) for key, filename in files.items()}
         except (OSError, ValueError, configparser.Error, ImportError) as error:
             self.production.status = "stuck"
-            environment = self.production.meta.get("environment", {})
-            environment.pop("files", None)
-            environment.pop("captured_at", None)
+            if environment is not None:
+                receipt = self.production.meta.get("environment", {})
+                receipt.pop("files", None)
+                receipt.pop("captured_at", None)
             retry = ("a fresh run directory and unused Asimov environment stage"
                      if staged else "a fresh run directory")
             raise PipelineException(
@@ -1025,6 +1031,7 @@ class Rift(Pipeline):
         else:
             self.logger.info(" ".join(command))
 
+            project_cwd = os.getcwd()
             with set_directory(self.production.event.work_dir):
                 pipe = subprocess.Popen(
                     command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
@@ -1059,9 +1066,10 @@ class Rift(Pipeline):
                         raise PipelineException(f"DAG file could not be created.\n{command}\n{out}\n\n{err}",
                             production=self.production.name,
                         )
-                    # Capture only after this invocation passed the builder's
-                    # fresh-directory guard and produced a DAG.
-                    self._capture_build_environment()
+                    # Capture only after a successful build. Asimov can resolve
+                    # a relative project root from the caller's working directory.
+                    with set_directory(project_cwd):
+                        self._capture_build_environment()
                     if self.production.event.repository:
                         # with set_directory(os.path.abspath(self.production.rundir)):
                         self._stage_xml_psds(rundir=rundir)
