@@ -156,6 +156,7 @@ def test_rift_build_dag_uses_frozen_inputs(monkeypatch, tmp_path):
             raise configparser.NoSectionError(section)
         values = {
             ("condor", "user"): "rift-ci",
+            ("project", "root"): str(tmp_path),
             ("general", "calibration"): "C01",
             ("general", "calibration_directory"): "C01_offline",
             ("pipelines", "environment"): str(tmp_path / "env"),
