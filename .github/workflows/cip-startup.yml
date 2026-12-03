@@ -106,7 +106,8 @@ jobs:
       - name: Run RIFT calibration-source conditioning and epoch regressions
         run: |
           python -m pip install bilby
-          python -m pip install --build-constraint .travis/pyseobnr-build-constraints.txt pyseobnr
+          # pygsl_lite's generated wrappers use the old Python integer API name.
+          CFLAGS="${CFLAGS:+$CFLAGS }-DPyInt_FromLong=PyLong_FromLong" python -m pip install --build-constraint .travis/pyseobnr-build-constraints.txt pyseobnr
           python -m pytest -q \
             MonteCarloMarginalizeCode/Code/test/test_calmarg_source_conditioning_epoch.py \
             MonteCarloMarginalizeCode/Code/test/test_calmarg_rift_source.py

@@ -30,8 +30,12 @@ def _snapshot(root):
     result = {}
     for entry in [root, *sorted(root.rglob("*"))]:
         stat = entry.lstat()
-        content = os.readlink(entry) if entry.is_symlink() else (
-            hashlib.sha256(entry.read_bytes()).hexdigest() if entry.is_file() else None)
+        if entry.is_symlink():
+            content = os.readlink(entry)
+        elif entry.name in {"environment.json", "environment-pip.txt", "environment-conda.txt"}:
+            content = stat.st_size
+        else:
+            content = hashlib.sha256(entry.read_bytes()).hexdigest() if entry.is_file() else None
         result[str(entry.relative_to(root))] = (stat.st_mode, stat.st_mtime_ns, content)
     return result
 
@@ -60,8 +64,9 @@ def _settings(values):
 @pytest.fixture
 def native(tmp_path):
     pytest.importorskip("asimov")
-    if importlib.metadata.version("asimov") != "0.8.0":
-        pytest.skip("native provenance regression is pinned to Asimov 0.8.0")
+    asimov_version = importlib.metadata.version("asimov")
+    if asimov_version not in {"0.8.0", "0.8.1"}:
+        pytest.skip("native provenance regression requires Asimov 0.8.0 or 0.8.1")
     import lal
     import lal.series
     from igwn_ligolw import utils
@@ -114,16 +119,21 @@ def native(tmp_path):
     pipe.logger = logging.getLogger("rift.native.lifecycle")
     settings = {"general": {"calibration_directory": "C01_offline", "calibration": "C01",
                              "webroot": str(tmp_path / "web")},
+                "project": {"root": str(tmp_path)},
                 "pipelines": {"environment": sys.prefix},
                 "rift": {"environment": sys.prefix}, "condor": {"user": "rift-ci"}}
     previous = os.getcwd()
     old_env = dict(os.environ)
     os.environ.update(SINGULARITY_RIFT_IMAGE="generation-only.sif",
                       SINGULARITY_BASE_EXE_DIR="/usr/bin/", RIFT_LOWLATENCY="True")
+    capture_dir = Path(production.rundir)
+    if asimov_version == "0.8.1":
+        capture_dir = tmp_path / ".asimov" / "environments" / event.name / production.name
     with _settings(settings):
         os.chdir(tmp_path)
         try:
             yield SimpleNamespace(pipe=pipe, production=production, run=Path(production.rundir),
+                capture_dir=capture_dir,
                 configure=lambda: analysis.Analysis.make_config(production, str(category / "native.ini")),
                 ini=category / "native.ini", coinc=coinc, cache=cache, root=tmp_path)
         finally:
@@ -132,27 +142,37 @@ def native(tmp_path):
             os.environ.update(old_env)
 
 
-def test_real_native_configuration_and_builder_preserve_provenance(native):
+@pytest.mark.parametrize("relative_project_root", [False, True], ids=["absolute-root", "relative-root"])
+def test_real_native_configuration_and_builder_preserve_provenance(native, relative_project_root):
     n = native
-    n.pipe.before_config(dryrun=False)
-    assert not n.run.exists(), "configuration must not pre-create the builder's run directory"
-    n.configure()
-    assert n.ini.is_file() and not n.run.exists()
-    n.pipe.build_dag()
+    project_root = str(n.root)
+    if relative_project_root:
+        project_root = "."
+        work_dir = n.root / "event-work"
+        work_dir.mkdir()
+        n.production.event.work_dir = str(work_dir)
+    with _settings({"project": {"root": project_root}}):
+        n.pipe.before_config(dryrun=False)
+        assert not n.run.exists(), "configuration must not pre-create the builder's run directory"
+        n.configure()
+        assert n.ini.is_file() and not n.run.exists() and not n.capture_dir.exists()
+        n.pipe.build_dag()
     assert (n.run / DAG).stat().st_size > 0
     assert list(n.run.glob("*.sub")), "real builder must emit submit descriptions"
-    environment = n.run / "environment.json"
+    environment = n.capture_dir / "environment.json"
     assert environment.is_file() and environment.stat().st_size
-    assert (n.run / "environment-pip.txt").is_file()
+    assert (n.capture_dir / "environment-pip.txt").is_file()
     recorded = n.production.meta["environment"]
     assert recorded["captured_at"] is True
-    assert all(Path(path).parent == n.run for path in recorded["files"].values())
+    assert all(Path(path).parent == n.capture_dir for path in recorded["files"].values())
     before = _snapshot(n.run)
+    captured_before = _snapshot(n.capture_dir)
     from RIFT.asimov.rift import PipelineException
     for action in (n.pipe.before_config, n.pipe.build_dag):
         with pytest.raises(PipelineException):
             action()
         assert _snapshot(n.run) == before
+        assert _snapshot(n.capture_dir) == captured_before
 
 
 @pytest.mark.parametrize("kind", ["scientific", "partial", "provenance", "empty", "stale-marker"])
@@ -224,7 +244,7 @@ def test_interrupted_real_generation_is_preserved_and_cannot_be_retried(native):
     with pytest.raises(PipelineException):
         n.pipe.build_dag()
     assert n.run.is_dir()
-    assert not (n.run / "environment.json").exists()
+    assert not (n.capture_dir / "environment.json").exists()
     assert not (n.run / DAG).exists()
     before = _snapshot(n.run)
     for action in (n.pipe.before_config, n.pipe.build_dag):
@@ -373,8 +393,8 @@ def test_concurrent_native_adapters_have_one_success_and_one_provenance_owner(na
     assert "FileExistsError" in next(message for status, _, message in receipts if status != "success")
     assert (n.run / DAG).is_file()
     assert list(n.run.glob("*.sub"))
-    assert (n.run / "environment.json").is_file()
-    assert (n.run / "environment-pip.txt").is_file()
+    assert (n.capture_dir / "environment.json").is_file()
+    assert (n.capture_dir / "environment-pip.txt").is_file()
 
 
 @pytest.mark.parametrize("name", ["environment.json", "environment-pip.txt", "environment-conda.txt"])
@@ -402,26 +422,98 @@ def test_capture_helper_never_replaces_occupied_provenance(native, name, kind):
     assert "environment" not in n.production.meta
 
 
-def test_capture_helper_rejects_swallowed_write_failure_with_stale_metadata(native):
-    n = native
-    blocker = n.root / "not-a-directory"
-    blocker.write_bytes(b"preserve me")
-    n.production.rundir = str(blocker / "run")
-    n.production.meta["environment"] = {
-        "captured_at": True,
-        "files": {"metadata": str(blocker / "run/environment.json")},
-        "unrelated": "preserve metadata outside capture receipt",
-    }
-    before = (blocker.read_bytes(), blocker.stat().st_mtime_ns)
+@pytest.mark.parametrize("occupied", ["stage", "symlink-stage", "symlink-parent"])
+def test_staged_capture_refuses_existing_directory_or_symlink(native, monkeypatch, occupied):
+    import asimov.environment
     from RIFT.asimov.rift import PipelineException
-    with pytest.raises(PipelineException, match="environment capture failed"):
+
+    n = native
+    if n.capture_dir == n.run:
+        pytest.skip("requires Asimov's project-local environment staging")
+    n.run.mkdir()
+    n.capture_dir.parent.parent.mkdir(parents=True)
+    protected = n.root / "protected"
+    protected.mkdir()
+    (protected / "environment.json").write_text("original provenance")
+    if occupied == "stage":
+        n.capture_dir.mkdir(parents=True)
+        (n.capture_dir / "environment.json").write_text("original provenance")
+        n.production.meta["environment"] = {
+            "captured_at": True,
+            "files": {"metadata": str(n.capture_dir / "environment.json")},
+        }
+    elif occupied == "symlink-stage":
+        n.capture_dir.parent.mkdir()
+        n.capture_dir.symlink_to(protected, target_is_directory=True)
+    else:
+        n.capture_dir.parent.symlink_to(protected, target_is_directory=True)
+    before = _snapshot(n.root)
+    old_receipt = n.production.meta.get("environment")
+
+    def unexpected_capture(directory):
+        pytest.fail("capture hook was called for unsafe staging directory")
+
+    monkeypatch.setattr(asimov.environment, "capture_and_save_environment", unexpected_capture)
+    with pytest.raises(PipelineException, match="unused Asimov environment stage"):
         n.pipe._capture_build_environment()
     assert n.production.status == "stuck"
-    assert (blocker.read_bytes(), blocker.stat().st_mtime_ns) == before
-    environment = n.production.meta["environment"]
-    assert "captured_at" not in environment
-    assert "files" not in environment
-    assert environment["unrelated"] == "preserve metadata outside capture receipt"
+    assert _snapshot(n.root) == before
+    assert n.production.meta.get("environment") == old_receipt
+    if old_receipt is not None:
+        assert old_receipt["captured_at"] is True
+        assert old_receipt["files"] == {"metadata": str(n.capture_dir / "environment.json")}
+
+
+@pytest.mark.parametrize("inconsistent", ["analysis-name", "capture-directory"])
+def test_staged_capture_refuses_inconsistent_layout(native, monkeypatch, inconsistent):
+    import asimov.environment
+    from RIFT.asimov.rift import PipelineException
+
+    n = native
+    if n.capture_dir == n.run:
+        pytest.skip("requires Asimov's project-local environment staging")
+    n.run.mkdir()
+    if inconsistent == "analysis-name":
+        n.production.name = "../other-analysis"
+    else:
+        monkeypatch.setattr(n.pipe, "_environment_dir", lambda: str(n.root / "elsewhere"))
+
+    def unexpected_capture(directory):
+        pytest.fail("capture hook was called with an inconsistent location")
+
+    monkeypatch.setattr(asimov.environment, "capture_and_save_environment", unexpected_capture)
+    with pytest.raises(PipelineException, match="unused Asimov environment stage"):
+        n.pipe._capture_build_environment()
+    assert "files" not in n.production.meta.get("environment", {})
+    assert not (n.root / ".asimov").exists()
+
+
+def test_capture_helper_rejects_swallowed_write_failure_with_stale_metadata(native, monkeypatch):
+    import asimov.environment
+    from RIFT.asimov.rift import PipelineException
+
+    n = native
+    n.run.mkdir()
+    n.production.meta["environment"] = {
+        "captured_at": True,
+        "files": {"metadata": str(n.run / "environment.json")},
+        "unrelated": "preserve metadata outside capture receipt",
+    }
+
+    capture_directories = []
+
+    def failed_capture(directory):
+        capture_directories.append(Path(directory))
+        raise OSError("capture failed")
+
+    monkeypatch.setattr(asimov.environment, "capture_and_save_environment", failed_capture)
+    with pytest.raises(PipelineException, match="environment capture failed"):
+        n.pipe._capture_build_environment()
+    assert capture_directories == [n.capture_dir]
+    assert n.production.status == "stuck"
+    assert n.production.meta["environment"] == {
+        "unrelated": "preserve metadata outside capture receipt",
+    }
 
 
 @pytest.mark.parametrize("kind", ["relative", "fallback"])
@@ -476,7 +568,7 @@ def test_builder_exit_zero_without_regular_dag_fails_without_capture(native, kin
         n.pipe.build_dag()
     assert (n.root / "builder-called").exists()
     assert n.production.status == "stuck"
-    assert not (n.run / "environment.json").exists()
+    assert not (n.capture_dir / "environment.json").exists()
     assert "files" not in n.production.meta.get("environment", {})
 
 
@@ -519,8 +611,9 @@ def test_dryrun_configuration_writes_no_frame_cache(native):
 
 
 @pytest.mark.parametrize("violation", ["no-manifest", "no-metadata", "metadata-elsewhere", "file-elsewhere",
-                                       "empty-manifest", "symlink-manifest"])
-def test_capture_receipt_must_describe_nonempty_files_in_rundir(native, monkeypatch, violation):
+                                       "empty-manifest", "symlink-manifest", "hardlink-manifest",
+                                       "wrong-filename", "unreported-file"])
+def test_capture_receipt_must_describe_only_expected_nonempty_files(native, monkeypatch, violation):
     import asimov.environment
     n = native
     n.run.mkdir()
@@ -546,7 +639,14 @@ def test_capture_receipt_must_describe_nonempty_files_in_rundir(native, monkeypa
         elif violation == "symlink-manifest":
             (elsewhere / "pip.txt").write_text("pip")
             files["pip"].symlink_to(elsewhere / "pip.txt")
-        if violation not in ("no-manifest", "empty-manifest", "symlink-manifest"):
+        elif violation == "hardlink-manifest":
+            (elsewhere / "pip.txt").write_text("pip")
+            os.link(elsewhere / "pip.txt", files["pip"])
+        elif violation == "wrong-filename":
+            files["pip"] = directory / "unrelated.txt"
+        elif violation == "unreported-file":
+            (directory / "environment-conda.txt").write_text("unreported")
+        if violation not in ("no-manifest", "empty-manifest", "symlink-manifest", "hardlink-manifest"):
             files["pip"].write_text("pip")
         return {key: str(path) for key, path in files.items()}
 
@@ -569,7 +669,7 @@ def test_cached_pip_freeze_failure_is_retried(native):
         n.pipe._capture_build_environment()
     finally:
         asimov.environment._PACKAGE_CACHE.pop(key, None)
-    assert (n.run / "environment-pip.txt").stat().st_size > 0
+    assert (n.capture_dir / "environment-pip.txt").stat().st_size > 0
 
 
 def test_builder_ini_parsing_matches_builder(native):

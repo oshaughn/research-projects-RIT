@@ -8,6 +8,11 @@ on:
 
 jobs:
   asimov-integration:
+    name: ${{ matrix.asimov-version == '0.8.0' && 'asimov-integration' || 'asimov-integration (0.8.1)' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        asimov-version: ['0.8.0', '0.8.1']
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +35,7 @@ jobs:
       - name: Install Asimov 0.8 and external pipeline plugins
         run: |
           python -m pip install \
-            'asimov==0.8.0' \
+            'asimov==${{ matrix.asimov-version }}' \
             bilby \
             'asimov-gwdata>=0.4,<0.5' \
             'asimov-bayeswave>=0.2,<0.3' \
