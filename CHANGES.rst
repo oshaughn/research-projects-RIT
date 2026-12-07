@@ -4,6 +4,8 @@ Development tree is rift_O4c.
 
   - (rc0) PR 266 asimov fix for 0.8.1 - capturing environment and no barf.
 
+release is rc0.
+    
 0.0.17.14
 ---------
 Development tree is rift_O4c.
