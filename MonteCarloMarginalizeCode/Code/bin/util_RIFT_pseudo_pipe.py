@@ -294,6 +294,9 @@ parser.add_argument("--n-output-samples-last",type=int,default=20000,help="Numbe
 parser.add_argument("--internal-last-iteration-extrinsic-samples-per-ile",default=5,type=int,help="Draw this many samples from each ILE job")
 parser.add_argument("--internal-last-iteration-extrinsic-samples-per-ile-internal",default=10,type=int,help="Draw this many samples from each ILE job")
 parser.add_argument("--internal-cip-cap-neff",type=int,default=500,help="Largest value for CIP n_eff to use for *non-final* iterations. ALWAYS APPLIED. ")
+parser.add_argument("--internal-cip-neff-internal",type=int,default=None,help="If set, the per-worker CIP --n-eff for every iteration group except the last. Replaces the default, which is min(n_output_samples/cip_explode_jobs, internal_cip_cap_neff/cip_explode_jobs + 1). Default unset (no change).")
+parser.add_argument("--internal-cip-neff-internal-last",type=int,default=None,help="If set, the per-worker CIP --n-eff for the last iteration group. Replaces the default n_output_samples/cip_explode_jobs_last. Default unset (no change).")
+parser.add_argument("--internal-cip-neff-lower-bound",type=int,default=None,help="If set, a floor on the per-worker CIP --n-eff for every iteration group, applied after the defaults and --internal-cip-neff-internal[-last]. Use when many CIP workers drive internal_cip_cap_neff/cip_explode_jobs too low. Default unset (no change).")
 parser.add_argument('--internal-cip-tripwire',type=float,help="Passed to CIP")
 parser.add_argument("--internal-cip-temper-log",action='store_true',help="Use temper_log in CIP.  Helps stabilize adaptation for high q for example")
 parser.add_argument("--internal-cip-request-memory",default=None,type=int,help="ILE memory request in Mb. Only experts should change this.")
@@ -1143,6 +1146,25 @@ if opts.cip_explode_jobs_auto:
           print("  LARGE OUTPUT SAMPLES, CHANGING FINAL EXPLODE to keep n_eff in CIP reasonable ", opts.cip_explode_job_last)
 
     
+def cip_n_eff_for_group(is_last, n_sample_target, n_workers, n_workers_last, cap_neff,
+                        neff_internal=None, neff_internal_last=None, neff_lower_bound=None):
+    """Per-worker CIP --n-eff for one iteration group.
+
+    With the three overrides unset this is the historical value, unchanged.
+    """
+    if not is_last:
+        n_eff = int(n_sample_target/n_workers)
+        n_eff = np.amin([cap_neff/n_workers + 1, n_eff]) # n_eff: make sure to do *less* than the limit. Lowering this saves immensely on internal/exploration runtime
+        if neff_internal is not None:
+            n_eff = neff_internal
+    else:
+        n_eff = int(n_sample_target/n_workers_last)
+        if neff_internal_last is not None:
+            n_eff = neff_internal_last
+    if (neff_lower_bound is not None) and (n_eff < neff_lower_bound):
+        n_eff = neff_lower_bound
+    return n_eff
+
 # Add arguments to the file we will use
 instructions_cip = list(map(lambda x: x.rstrip().split(' '), raw_lines))#np.loadtxt("helper_cip_arg_list.txt", dtype=str)
 n_iterations =0
@@ -1169,12 +1191,10 @@ for indx in np.arange(len(instructions_cip)):
     n_workers_last =n_workers
     if opts.cip_explode_jobs_last:
         n_workers_last = opts.cip_explode_jobs_last
-    n_eff_cip_last = int(n_sample_target/n_workers_last)
-    if indx < len(instructions_cip)-1: # on all but 
-        n_eff_cip_here= int(n_sample_target/n_workers)
-        n_eff_cip_here = np.amin([opts.internal_cip_cap_neff/n_workers + 1, n_eff_cip_here]) # n_eff: make sure to do *less* than the limit. Lowering this saves immensely on internal/exploration runtime
-    else:
-        n_eff_cip_here = n_eff_cip_last
+    n_eff_cip_here = cip_n_eff_for_group(indx == len(instructions_cip)-1, n_sample_target, n_workers, n_workers_last, opts.internal_cip_cap_neff,
+                                         neff_internal=opts.internal_cip_neff_internal,
+                                         neff_internal_last=opts.internal_cip_neff_internal_last,
+                                         neff_lower_bound=opts.internal_cip_neff_lower_bound)
     n_sample_min_per_worker = int(n_eff_cip_here/100)+2  # need at least 2 samples, and don't have any worker fall down on the job too much compared to the target
 
     # Analyze the iteration report
