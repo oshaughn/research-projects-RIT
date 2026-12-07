@@ -289,6 +289,7 @@ parser.add_argument("--supplementary-coordinate-output-parameter", action='appen
                          "parameters / OUTPUT_PARAMETERS attribute is used.")
 parser.add_argument("--verbose",action='store_true',help='print matplotlibrc data')
 parser.add_argument("--no-special-param-ranges",action='store_true',help='Wipe all artifical param ranges; let samples guide the ranges')
+parser.add_argument("--corner-plot-dpi", default=None, type=float, help='Provide a dpi value to overwrite default dpi for corner plot')
 opts=  parser.parse_args()
 
 plt.rc('axes',unicode_minus=False)
@@ -1151,6 +1152,9 @@ if opts.use_title:
 
 param_postfix = "_".join(opts.parameter)
 res_base = len(opts.parameter)*dpi_base
+if opts.corner_plot_dpi is not None:
+    res_base = opts.corner_plot_dpi
+    
 if not(opts.matplotlib_block_defaults):
     matplotlib.rcParams.update({'font.size': 11+int(len(opts.parameter)), 'legend.fontsize': legend_font_base+int(1.3*len(opts.parameter))})   # increase font size if I have more panels, to keep similar aspect
 plt.savefig("corner_"+param_postfix+fig_extension,dpi=res_base)        # use more resolution, to make sure each image remains of consistent quality
