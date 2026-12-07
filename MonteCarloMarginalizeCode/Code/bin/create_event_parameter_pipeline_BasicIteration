@@ -216,6 +216,8 @@ parser.add_argument("--cip-args",default=None,help="filename of args_cip.txt fil
 parser.add_argument("--cip-args-list",default=None,help="filename of args_cip_list.file, which holds CIP arguments.  Overrides cip-args if present. One CIP_n.sub file is created for each line in the file, which is used for an integer m iterations, where m is the first item of each line (normally 'X' in CIP)")
 parser.add_argument("--cip-explode-jobs",default=None,type=int,help="Number of CIP jobs to use to use in parallel to produce posterior samples for each iteration. Code will generate a fit first, save it, use this number of workers in parallel to generate samples, and then consolidates the samples together. Note that --n-output-samples and --n-eff are NOT adjusted ... if the user wants to adaptively fix the resolution, that needs to be controlled at a higher level")
 parser.add_argument("--cip-explode-jobs-last",default=None,type=int,help="Like cip_explode_jobs, but ONLY for last batch. Only applies if using --cip-args-list. Note does NOT adjust control settinggs like n-eff, n-max, so you will need to do this in outside control tools")
+parser.add_argument("--cip-n-eff-last",default=None,type=int,help="If set, the --n-eff of the final-iteration CIP workers when --last-iteration-extrinsic is set. Replaces the default, last_iteration_extrinsic_nsamples/cip_explode_jobs_last; --n-output-samples per worker keeps that default. pseudo_pipe passes --internal-cip-neff-internal-last here. Default unset (no change).")
+parser.add_argument("--cip-n-eff-last-lower-bound",default=None,type=int,help="If set, a floor on the --n-eff of the final-iteration CIP workers when --last-iteration-extrinsic is set, applied last. pseudo_pipe passes --internal-cip-neff-lower-bound here. Default unset (no change).")
 parser.add_argument("--cip-explode-jobs-dag",action='store_true',help="If using a worker, that worker has its own node, not a 'queue N' statement on one node. Helps for stability with many workers with high failure probability")
 parser.add_argument("--cip-explode-jobs-subdag",action='store_true',help="If using a worker, create a subdag that iterates until the target number of samples are produced, using a POST script on a subdag to repeat effort. Imposes cip_explode_jobs_dag. Note that the actual number used for cip_explode_jobs MAY NOT BE IMPLEMENTED or may be a cap (in progress)")
 parser.add_argument("--cip-explode-jobs-flat",action='store_true',help="Pass to use the same arguments for all worker jobs. The main job will be /bin/true.")
@@ -1163,7 +1165,12 @@ else:
            # if the last set of workers, we are making extrinsic samples, so change the output samples  
            if indx == len(cip_args_lines) -1 and opts.last_iteration_extrinsic: # on last iteration, doing extrinsic phase
                n_samples_per_job = int(opts.last_iteration_extrinsic_nsamples/(1.0*opts.cip_explode_jobs_last))
-               cip_args_extra +=" --n-eff {} --n-output-samples {} ".format(n_samples_per_job,n_samples_per_job)
+               final_target = n_samples_per_job
+               if opts.cip_n_eff_last is not None:
+                   final_target = opts.cip_n_eff_last
+               if (opts.cip_n_eff_last_lower_bound is not None) and (final_target < opts.cip_n_eff_last_lower_bound):
+                   final_target = opts.cip_n_eff_last_lower_bound
+               cip_args_extra +=" --n-eff {} --n-output-samples {} ".format(final_target,n_samples_per_job)
                if not (opts.use_eccentricity_squared_sampling):
                    cip_args_lines[indx] = cip_args_lines[indx].replace(' --parameter eccentricity_squared ',' --parameter-implied eccentricity_squared --parameter-nofit eccentricity ')
                if not (opts.use_eccentricity_ln_sampling):
