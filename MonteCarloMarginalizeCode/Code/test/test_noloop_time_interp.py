@@ -92,7 +92,8 @@ def test_cpu_q_product_peak_memory_is_one_tile(monkeypatch):
     finally:
         tracemalloc.stop()
     out_bytes = 16 * n_ext * npts
-    assert peak < out_bytes + 4 * cap, peak
+    # one live tile (each is freed before the next is built), plus small per-row temporaries
+    assert peak < out_bytes + 1.6 * cap, peak
 
 
 def test_noloop_with_one_row_tiles_matches_frozen_o4c(monkeypatch):
@@ -116,3 +117,12 @@ def test_noloop_with_one_row_tiles_matches_frozen_o4c(monkeypatch):
             got = np.asarray(FL.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(*args, **kw))
             assert np.any(want != 0)
             assert got.tobytes() == want.tobytes(), (stencil, pm)
+
+
+def test_cpu_q_product_rejects_mismatched_rows():
+    import pytest
+    import RIFT.likelihood.factored_likelihood as FL
+    q = np.ones((50, 2), complex)
+    start = np.zeros(4, dtype=np.int32)
+    with pytest.raises(ValueError, match="rows"):
+        FL._q_inner_product_numpy(q, np.ones((5, 2), complex), start, None, 8, "nearest")
