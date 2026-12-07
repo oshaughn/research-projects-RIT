@@ -2097,6 +2097,40 @@ def _nearest_Q_window_numpy(Q_block, start_indices, npts, xpy=np):
     return Qlms
 
 
+# Byte cap on one (rows, npts, n_lm) complex128 Q-window tile in _q_inner_product_numpy.
+_Q_CPU_WINDOW_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _q_inner_product_numpy(Q_block, A, start_indices, fractional_offsets, npts, time_interp,
+                           time_stride=1):
+    """CPU counterpart of the Q_inner_product cupy kernels.
+
+    Returns out[e, t] = sum_j A[e, j] W[e, t, j], shape (n_extrinsic, npts), where W is the
+    nearest or cubic Q window.  The window is built and contracted in tiles of extrinsic rows,
+    each at most _Q_CPU_WINDOW_MAX_BYTES, so peak memory is the output plus one tile.
+    Building W whole costs 16*n_extrinsic*npts*n_lm bytes: about 10 GiB at n_extrinsic=40000,
+    npts=800, n_lm=21, and the old call site added a same-sized conj(broadcast(A)) temporary.
+    Row e of the output reads only row e of W and A, so the result does not depend on the tile.
+    As before, time_stride applies to the cubic stencil only.
+    """
+    n_ext = len(start_indices)
+    n_lm = Q_block.shape[1]
+    if A.shape[0] != n_ext:
+        raise ValueError("A has %d rows, start_indices %d" % (A.shape[0], n_ext))
+    out = np.empty((n_ext, npts), dtype=np.complex128)
+    rows = max(1, int(_Q_CPU_WINDOW_MAX_BYTES) // max(1, 16 * int(npts) * int(n_lm)))
+    for e0 in range(0, n_ext, rows):
+        e1 = min(n_ext, e0 + rows)
+        if time_interp == 'nearest':
+            W = _nearest_Q_window_numpy(Q_block, start_indices[e0:e1], npts)
+        else:
+            W = _cubic_Q_window_numpy(Q_block, start_indices[e0:e1], fractional_offsets[e0:e1],
+                                      npts, time_stride=time_stride)
+        np.einsum("ej,etj->et", A[e0:e1], W, out=out[e0:e1])
+        del W     # free this tile before the next is built
+    return out
+
+
 # Bound the coarse time-by-extrinsic workspace before dense quadrature starts.
 # The sampler's statistical batch size is untouched. These are implementation
 # budgets, not a promised bound for arbitrary user-supplied callback workspace.
@@ -2489,22 +2523,13 @@ def _DiscreteFactoredLogLikelihoodViaArrayVectorNoLoopUnchunked(tvals, P_vec, lo
               ifirst, frac_first, npts, time_stride=time_stride,
               )
         else:
-          Q_block = rholmsArrayDict[det].T
-          if time_interp == 'nearest':
-              Qlms = _nearest_Q_window_numpy(Q_block, ifirst, npts, xpy=xpy)
-          else:
-              Qlms = _cubic_Q_window_numpy(Q_block, ifirst, frac_first, npts, time_stride=time_stride)
-          if phase_marginalization:
-              Qlms[:, :, 1] = xpy.conj(Qlms[:, :, 1])
-
-          FY_dummy_t = np.broadcast_to(
-            (F_vec_dummy_lm * Ylms_vec)[:, np.newaxis],
-            Qlms.shape,
-            )
-
-          Q_prod_result =  np.einsum(
-            "...i,...i",
-            np.conj(FY_dummy_t), Qlms,
+          # Q already carries the phase-marginalization conjugation of mode 1.  The stencil
+          # weights are real, so gathering conj(Q) equals conjugating the gathered window,
+          # which is what this branch used to do.  Tiled: no (n_ext, npts, n_lm) window.
+          Q_block = Q if phase_marginalization else rholmsArrayDict[det].T
+          Q_prod_result = _q_inner_product_numpy(
+            Q_block, np.conj(F_vec_dummy_lm * Ylms_vec),
+            ifirst, frac_first, npts, time_interp, time_stride=time_stride,
             )
 
         xpy.multiply(Q_prod_result, invDistMpc[..., np.newaxis], out=Q_prod_result)

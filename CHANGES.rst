@@ -1,3 +1,11 @@
+0.0.17.15
+---------
+Development tree is rift_O4c.
+
+  - (rc0) PR 266 asimov fix for 0.8.1 - capturing environment and no barf.
+
+release is rc0.
+    
 0.0.17.14
 ---------
 Development tree is rift_O4c.
@@ -167,7 +175,7 @@ Development tree is rift_O4c.
     IDs and multiplicities alongside posterior XML and keeps branch-prior
     factors out of exported event likelihoods.
 
-Release candidate is rc15.
+Release is rc15.
 
 0.0.17.13
 ---------
