@@ -93,3 +93,26 @@ def test_cpu_q_product_peak_memory_is_one_tile(monkeypatch):
         tracemalloc.stop()
     out_bytes = 16 * n_ext * npts
     assert peak < out_bytes + 4 * cap, peak
+
+
+def test_noloop_with_one_row_tiles_matches_frozen_o4c(monkeypatch):
+    """Whole NoLoop lnL(t) with one-row tiles against the frozen pre-tiling O4c NoLoop
+    (test/noloop_o4c_reference.py), bit for bit, nearest and cubic, with and without
+    phase marginalization."""
+    from pathlib import Path
+    import RIFT.likelihood.factored_likelihood as FL
+    from test_noloop_accumulator_shapes import _inputs
+    namespace = dict(vars(FL))
+    ref_path = Path(__file__).with_name('noloop_o4c_reference.py')
+    exec(compile(ref_path.read_text(), str(ref_path), 'exec'), namespace)
+    legacy = namespace['_DiscreteFactoredLogLikelihoodViaArrayVectorNoLoopUnchunked']
+    args = _inputs(n_ex=9, npts=16)
+    args[1].dist *= np.geomspace(0.8, 2., 9)
+    monkeypatch.setattr(FL, "_Q_CPU_WINDOW_MAX_BYTES", 1)
+    for stencil in ("nearest", "cubic"):
+        for pm in (False, True):
+            kw = dict(time_interp=stencil, phase_marginalization=pm, xpy=np, return_lnLt=True)
+            want = np.asarray(legacy(*args, **kw))
+            got = np.asarray(FL.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(*args, **kw))
+            assert np.any(want != 0)
+            assert got.tobytes() == want.tobytes(), (stencil, pm)

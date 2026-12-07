@@ -2115,6 +2115,8 @@ def _q_inner_product_numpy(Q_block, A, start_indices, fractional_offsets, npts, 
     """
     n_ext = len(start_indices)
     n_lm = Q_block.shape[1]
+    if A.shape[0] != n_ext:
+        raise ValueError("A has %d rows, start_indices %d" % (A.shape[0], n_ext))
     out = np.empty((n_ext, npts), dtype=np.complex128)
     rows = max(1, int(_Q_CPU_WINDOW_MAX_BYTES) // max(1, 16 * int(npts) * int(n_lm)))
     for e0 in range(0, n_ext, rows):
@@ -2125,6 +2127,7 @@ def _q_inner_product_numpy(Q_block, A, start_indices, fractional_offsets, npts, 
             W = _cubic_Q_window_numpy(Q_block, start_indices[e0:e1], fractional_offsets[e0:e1],
                                       npts, time_stride=time_stride)
         np.einsum("ej,etj->et", A[e0:e1], W, out=out[e0:e1])
+        del W     # free this tile before the next is built
     return out
 
 
