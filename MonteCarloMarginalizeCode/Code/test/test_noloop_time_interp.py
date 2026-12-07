@@ -43,3 +43,53 @@ def test_cubic_q_window_reproduces_cubic_polynomial():
     expected = np.column_stack([expected_values, expected_values + 1j * expected_values])
 
     assert np.allclose(cubic[0], expected)
+
+
+# _q_inner_product_numpy builds the CPU Q window in tiles of extrinsic rows and contracts each
+# tile; the untiled window was 16*n_extrinsic*npts*n_lm bytes (~10 GiB at 40000 x 800 x 21).
+def _untiled_q_product(q, a, start, frac, npts, stencil, stride):
+    if stencil == "nearest":
+        window = _nearest_Q_window_numpy(q, start, npts)
+    else:
+        window = _cubic_Q_window_numpy(q, start, frac, npts, time_stride=stride)
+    return np.einsum("ej,etj->et", a, window)
+
+
+def test_cpu_q_product_tiling_is_exact(monkeypatch):
+    import RIFT.likelihood.factored_likelihood as FL
+    rng = np.random.default_rng(3)
+    n_time, n_lm, n_ext, npts = 120, 5, 23, 17
+    q = rng.normal(size=(n_time, n_lm)) + 1j * rng.normal(size=(n_time, n_lm))
+    a = rng.normal(size=(n_ext, n_lm)) + 1j * rng.normal(size=(n_ext, n_lm))
+    # rows hanging off both ends exercise the zero extension
+    start = rng.integers(-10, n_time - npts + 10, size=n_ext).astype(np.int32)
+    frac = rng.uniform(0.0, 1.0, size=n_ext)
+    for stencil, stride in [("nearest", 1), ("cubic", 1), ("cubic", 3)]:
+        f = None if stencil == "nearest" else frac
+        ref = _untiled_q_product(q, a, start, f, npts, stencil, stride)
+        for rows in (1, 7, n_ext, 10 * n_ext):
+            monkeypatch.setattr(FL, "_Q_CPU_WINDOW_MAX_BYTES", rows * 16 * npts * n_lm)
+            got = FL._q_inner_product_numpy(q, a, start, f, npts, stencil, time_stride=stride)
+            assert got.shape == (n_ext, npts)
+            assert got.tobytes() == ref.tobytes(), (stencil, stride, rows)
+
+
+def test_cpu_q_product_peak_memory_is_one_tile(monkeypatch):
+    import tracemalloc
+    import RIFT.likelihood.factored_likelihood as FL
+    rng = np.random.default_rng(4)
+    n_time, n_lm, n_ext, npts = 400, 21, 1500, 200     # untiled window: 100.8 MB
+    q = rng.normal(size=(n_time, n_lm)) + 1j * rng.normal(size=(n_time, n_lm))
+    a = rng.normal(size=(n_ext, n_lm)) + 1j * rng.normal(size=(n_ext, n_lm))
+    start = rng.integers(0, n_time - npts, size=n_ext).astype(np.int32)
+    frac = rng.uniform(0.0, 1.0, size=n_ext)
+    cap = 1 << 20
+    monkeypatch.setattr(FL, "_Q_CPU_WINDOW_MAX_BYTES", cap)
+    tracemalloc.start()
+    try:
+        FL._q_inner_product_numpy(q, a, start, frac, npts, "cubic")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    out_bytes = 16 * n_ext * npts
+    assert peak < out_bytes + 4 * cap, peak
