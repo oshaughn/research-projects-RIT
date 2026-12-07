@@ -38,6 +38,8 @@ jobs:
           python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_q2_fft_memory.py
       - name: Check native and external workflow waveform dispatch
         run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_workflow_waveform_dispatch.py
+      - name: Check pseudo_pipe CIP n_eff overrides
+        run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_pseudo_pipe_cip_neff_overrides.py
       - name: Run real CIP startup and EOS validation regressions
         run: |
           python -m pytest -q \
