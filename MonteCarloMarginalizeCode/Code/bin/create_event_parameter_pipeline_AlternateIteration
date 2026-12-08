@@ -185,6 +185,8 @@ parser.add_argument("--cip-args",default=None,help="filename of args_cip.txt fil
 parser.add_argument("--cip-args-list",default=None,help="filename of args_cip_list.file, which holds CIP arguments.  Overrides cip-args if present. One CIP_n.sub file is created for each line in the file, which is used for an integer m iterations, where m is the first item of each line (normally 'X' in CIP)")
 parser.add_argument("--cip-explode-jobs",default=None,type=int,help="Number of CIP jobs to use to use in parallel to produce posterior samples for each iteration. Code will generate a fit first, save it, use this number of workers in parallel to generate samples, and then consolidates the samples together. Note that --n-output-samples and --n-eff are NOT adjusted ... if the user wants to adaptively fix the resolution, that needs to be controlled at a higher level")
 parser.add_argument("--cip-explode-jobs-flat",action='store_true',help="Pass to use the same arguments for all worker jobs. The main job will be /bin/true.")
+parser.add_argument("--cip-n-eff-last",default=None,type=int,help="If set, the --n-eff of the final-iteration CIP workers when --last-iteration-extrinsic is set. Replaces the default, last_iteration_extrinsic_nsamples/cip_explode_jobs. Requires --cip-args-list; leaves --n-output-samples unchanged. pseudo_pipe passes --internal-cip-neff-internal-last here. Default unset (no change).")
+parser.add_argument("--cip-n-eff-last-lower-bound",default=None,type=int,help="If set, a floor on the --n-eff of the final-iteration CIP workers when --last-iteration-extrinsic is set, applied last. Requires --cip-args-list. pseudo_pipe passes --internal-cip-neff-lower-bound here. Default unset (no change).")
 parser.add_argument("--puff-exe",default=None,help="util_ParameterPuffball.py")
 parser.add_argument("--puff-args",default=None,help="util_ParameterPuffball arguments.  If not specified, puffball will not be performed  ")
 parser.add_argument("--puff-cadence",default=None,type=int,help="Every n iterations (not including 0), the puffball code will be applied.  Puffball points will be done *in addition* to the usual results from the DAG.  (The puffball is based on perturbing points from that iteration, and this will roughly double that iteration in ILE job size).  Proposed value 2 (i.e., puff overlap-grid-2, ...-4, ...-6.  If not specified, puffball will not be performed ")
@@ -237,6 +239,8 @@ parser.add_argument("--n-post-jobs",default=1,type=int,help="Number of posterior
 parser.add_argument("--use-bw-psd",action='store_true',help="Use BW PSD, attempting to use fiducial arguments as in LI for placement (i.e., signal at seglen -2). Assumes LI style data convention.  Necessary BW will be parsed out of ile-args.txt (required)")
 parser.add_argument("--use-full-submit-paths",action='store_true',help="DAG created has full paths to submit files generated. Note this is implemented on a per-file/as-needed basis, mainly to facilitate using this dag as an external subdag")
 opts=  parser.parse_args()
+if opts.cip_args_list is None and (opts.cip_n_eff_last is not None or opts.cip_n_eff_last_lower_bound is not None):
+    parser.error("--cip-n-eff-last and --cip-n-eff-last-lower-bound require --cip-args-list")
 
 
 local_worker_universe="vanilla"
@@ -888,7 +892,12 @@ else:
            # if the last set of workers, we are making extrinsic samples, so change the output samples  
            if indx == len(cip_args_lines) -1 and opts.last_iteration_extrinsic: # on last iteration, doing extrinsic phase
                n_samples_per_job = int(opts.last_iteration_extrinsic_nsamples/(1.0*opts.cip_explode_jobs))
-               cip_args_extra +=" --n-eff {} --n-output-samples {} ".format(n_samples_per_job,n_samples_per_job)
+               final_target = n_samples_per_job
+               if opts.cip_n_eff_last is not None:
+                   final_target = opts.cip_n_eff_last
+               if (opts.cip_n_eff_last_lower_bound is not None) and (final_target < opts.cip_n_eff_last_lower_bound):
+                   final_target = opts.cip_n_eff_last_lower_bound
+               cip_args_extra +=" --n-eff {} --n-output-samples {} ".format(final_target,n_samples_per_job)
            cip_job_worker, cip_job_worker_name = dag_utils.write_CIP_sub(tag='CIP_worker'+str(indx),log_dir=None,arg_str=cip_args_lines[indx]+cip_args_extra,request_memory=opts.request_memory_CIP,input_net=working_dir_inside_cip+'/all.net',output=fname_out,out_dir=out_dir_inside_cip,exe=opts.cip_exe,ncopies=n_explode,universe=local_worker_universe,no_grid=cip_no_grid,use_osg=opts.use_osg_cip,use_singularity=opts.use_osg_cip and opts.use_singularity,singularity_image=singularity_image,use_simple_osg_requirements=opts.use_osg_cip,transfer_files=['../all.net'])
            # Modify: set 'initialdir'
            cip_job_worker.add_condor_cmd("initialdir",opts.working_directory+"/iteration_$(macroiteration)_cip")
