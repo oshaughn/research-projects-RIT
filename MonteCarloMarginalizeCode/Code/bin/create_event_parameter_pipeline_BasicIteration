@@ -1166,8 +1166,10 @@ else:
            cip_args_extra = cip_args_extra.replace('my_fit','my_fit.pkl')
            # if the last set of workers, we are making extrinsic samples, so change the output samples  
            if indx == len(cip_args_lines) -1 and opts.last_iteration_extrinsic: # on last iteration, doing extrinsic phase
-               n_samples_per_job = int(opts.last_iteration_extrinsic_nsamples/(1.0*opts.cip_explode_jobs_last))
-               final_target = n_samples_per_job
+               n_eff_per_job, remainder = divmod(opts.last_iteration_extrinsic_nsamples, opts.cip_explode_jobs_last)
+               # Round up the output quota so the workers can fill the grid used by extrinsic ILE.
+               n_samples_per_job = n_eff_per_job + int(remainder > 0)
+               final_target = n_eff_per_job
                if opts.cip_n_eff_last is not None:
                    final_target = opts.cip_n_eff_last
                if (opts.cip_n_eff_last_lower_bound is not None) and (final_target < opts.cip_n_eff_last_lower_bound):

@@ -55,6 +55,8 @@ jobs:
         run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_workflow_waveform_dispatch.py
       - name: Check pseudo_pipe CIP n_eff overrides
         run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_pseudo_pipe_cip_neff_overrides.py
+      - name: Check pseudo_pipe auto final-explode raise
+        run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_pseudo_pipe_explode_jobs_last.py
       - name: Run real CIP startup and EOS validation regressions
         run: |
           python -m pytest -q \
