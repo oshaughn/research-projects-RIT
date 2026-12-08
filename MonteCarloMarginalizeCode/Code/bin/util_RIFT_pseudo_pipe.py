@@ -1142,8 +1142,8 @@ if opts.cip_explode_jobs_auto and event_dict["SNR"]:
 if opts.cip_explode_jobs_auto:
      n_eff_last_target_orig = opts.n_output_samples_last/opts.cip_explode_jobs_last
      if n_eff_last_target_orig > 300:
-          opts.cip_explode_job_last = int(opts.n_output_samples_last/300)
-          print("  LARGE OUTPUT SAMPLES, CHANGING FINAL EXPLODE to keep n_eff in CIP reasonable ", opts.cip_explode_job_last)
+          opts.cip_explode_jobs_last = int(opts.n_output_samples_last/300)
+          print("  LARGE OUTPUT SAMPLES, CHANGING FINAL EXPLODE to keep n_eff in CIP reasonable ", opts.cip_explode_jobs_last)
 
     
 def cip_n_eff_for_group(is_last, n_sample_target, n_workers, n_workers_last, cap_neff,
