@@ -74,6 +74,22 @@ def test_builder_final_worker_n_eff(tmp_path, extra, expected):
     assert float(n_eff) == (DEFAULT if expected is None else expected)
 
 
+@pytest.mark.parametrize("builder", ["BasicIteration", "AlternateIteration"])
+@pytest.mark.parametrize("option", ["--cip-n-eff-last", "--cip-n-eff-last-lower-bound"])
+def test_builder_rejects_override_without_cip_args_list(tmp_path, builder, option):
+    pytest.importorskip("lal")
+    cip_args = tmp_path / "cip.args"
+    cip_args.write_text("X --n-eff 33\n")
+    env = dict(os.environ, PYTHONPATH=str(CODE) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    proc = subprocess.run(
+        [sys.executable, str(BIN / ("create_event_parameter_pipeline_" + builder)),
+         "--cip-args", str(cip_args), "--last-iteration-extrinsic", option, "700"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90,
+    )
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "require --cip-args-list" in proc.stderr
+
+
 def _forwarding_block():
     """pseudo_pipe's module-level statements that add the two builder options."""
     nodes = [n for n in ast.parse(PSEUDO.read_text()).body if isinstance(n, ast.If)
