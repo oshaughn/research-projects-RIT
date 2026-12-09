@@ -1,3 +1,15 @@
+0.0.17.16
+---------
+Development tree is rift_O4c.
+
+  - (rc0) PR 268 reduces CPU memory use in cubic NoLoop time interpolation
+    by contracting Q windows in tiles. PR 252 builds helper-selected
+    transverse-spin RF fits with the explicit RF method. PR 263 some GitHub Actions workflows to Ubuntu 24.04 and
+    adds a manual Ubuntu migration canary.
+    PR 270-272 adds per-worker CIP effective sample size overrides for
+    intermediate and final groups.
+    PR 267 fixes CI for maximum-likelihood waveform CLI startup on macOS ARM64.
+
 0.0.17.15
 ---------
 Development tree is rift_O4c.
