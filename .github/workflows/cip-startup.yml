@@ -131,6 +131,12 @@ jobs:
           python -m pytest -q \
             MonteCarloMarginalizeCode/Code/test/test_calmarg_source_conditioning_epoch.py \
             MonteCarloMarginalizeCode/Code/test/test_calmarg_rift_source.py
+      - name: Check projected polarization in AV, NoLoop and generated ILE jobs
+        run: |
+          python -m pytest -q -rs \
+            MonteCarloMarginalizeCode/Code/test/test_psi_j.py \
+            MonteCarloMarginalizeCode/Code/test/test_sample_psi_j_driver.py \
+            MonteCarloMarginalizeCode/Code/test/test_sample_psi_j_pipeline.py
       - name: Run O4c time quadrature and interpolation regressions
         run: |
           python -m pytest -q \

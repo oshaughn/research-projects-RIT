@@ -16,6 +16,7 @@
 
 import numpy as np
 import argparse
+import re
 import shlex
 import subprocess
 import os
@@ -121,6 +122,51 @@ def retrieve_event_from_coinc(fname_coinc):
     event_dict['SNR'] = snr_list[max_snr_idx]
     event_dict['tref'] = tref_list[max_snr_idx]
     return event_dict
+
+
+def _psi_j_ile_flags(line, parser):
+    """Check every sampler request before optparse can keep only the last."""
+    tokens = shlex.split(line)
+    flags = {token.split("=", 1)[0] for token in tokens}
+    for i, token in enumerate(tokens):
+        option, sep, method = token.partition("=")
+        if option == "--sampler-method":
+            if not sep:
+                method = tokens[i + 1] if i + 1 < len(tokens) else None
+            if method != "AV":
+                parser.error("--ile-sample-psi-j requires --sampler-method AV in ILE arguments")
+    if {"--inclination", "--inclination-cosine-sampler"} <= flags:
+        parser.error("--ile-sample-psi-j cannot combine an --inclination pin with --inclination-cosine-sampler")
+    conflicts = flags.intersection({"--psi", "--limit-psi", "--psi-marginalization",
+                                    "--internal-rotate-phase", "--rotation-slow", "--freqresponse",
+                                    "--zero-likelihood", "--no-adapt"})
+    if conflicts:
+        parser.error("--ile-sample-psi-j conflicts with " + ", ".join(sorted(conflicts)))
+    return flags
+
+
+def _equatorial_sky_pins(line):
+    """Pin physical angles, even if the helper proposed a transformed sky."""
+    if not re.search(r"(?<!\S)--(?:right-ascension|declination)(?=[=\s])", line):
+        return line
+    # Keep the original quoting of other values, e.g. waveform dictionaries
+    # and Condor macros. Strip only complete worker options.
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    parts = []
+    start = 0
+    for token in lexer:
+        end = lexer.instream.tell()
+        parts.append((token, line[start:end]))
+        start = end
+    flags = {token.split("=", 1)[0] for token, _ in parts}
+    if not flags.intersection({"--right-ascension", "--declination"}):
+        return line
+    drop = {"--internal-sky-network-coordinates", "--internal-sky-network-coordinates-raw"}
+    if "--declination" in flags:
+        drop.add("--declination-cosine-sampler")
+    return "".join(raw for token, raw in parts if token not in drop)
 
 
 def unsafe_parse_arg_string(my_argstr,match):
@@ -237,6 +283,10 @@ parser.add_argument("--choose-data-LI-seglen",action='store_true')
 parser.add_argument("--fix-bns-sky",action='store_true')
 parser.add_argument("--declination",default=0.1,type=float)
 parser.add_argument("--right-ascension",default=0.57,type=float)
+parser.add_argument("--ile-sample-psi-j", action="store_true",
+    help="Adapt polarization relative to projected J in every batchmode ILE stage, including "
+         "ILE_extr. Requires L-frame modes, sampled orbital phase and uniform polarization. "
+         "Selects AV unless a conflicting sampler was specified. Outputs retain physical L-frame psi.")
 parser.add_argument("--ile-sampler-method",type=str,default=None)
 parser.add_argument("--ile-n-eff",type=int,default=None,help="ILE n_eff passed to helper/downstream. Default internally is 50; lower is faster but less accurate, going much below 10 could be dangerous ")
 parser.add_argument("--cip-sampler-method",type=str,default=None)
@@ -382,6 +432,8 @@ if (opts.use_ini):
         # attempt to lazy-select the command-line that are present in the ini file section
         for item in rift_items:
             item_renamed = item.replace('-','_')
+            if item_renamed == "ile_sample_psi_j" and opts.ile_sample_psi_j:
+                continue  # An explicit CLI request takes precedence over an ini default.
             if (item_renamed in config_dict):
                 val = rift_items[item].strip()
 #                if not(config_dict[item_renamed]):   # needs to be set to some value. Don't *disable* what is enabled on command line
@@ -402,6 +454,26 @@ if (opts.use_ini):
         for item in rift_items:
             val = rift_items[item].strip()
             ile_condor_commands.append([item, val])
+
+# Some ini files quote the entire manual argument list. Unwrap that list
+# before checking or emitting its individual flags. Keep quoted values intact.
+if (isinstance(opts.manual_extra_ile_args, str) and opts.manual_extra_ile_args.lstrip().startswith(('"', "'"))
+        and (opts.ile_sample_psi_j or opts.fix_bns_sky or "--declination" in opts.manual_extra_ile_args
+             or "--right-ascension" in opts.manual_extra_ile_args)):
+    _manual = shlex.split(opts.manual_extra_ile_args)
+    if len(_manual) == 1 and _manual[0].lstrip().startswith("--"):
+        opts.manual_extra_ile_args = _manual[0]
+
+# Resolve after the ini so the workers use a consistent sampler.
+if opts.ile_sample_psi_j:
+    _psi_j_ile_flags(opts.manual_extra_ile_args or "", parser)
+    if opts.ile_sampler_method not in (None, "AV"):
+        parser.error("--ile-sample-psi-j requires --ile-sampler-method AV (check [rift-pseudo-pipe])")
+    opts.ile_sampler_method = "AV"
+    if opts.internal_mitigate_fd_J_frame != "L_frame":
+        parser.error("--ile-sample-psi-j requires L-frame modes")
+    if opts.internal_ile_rotate_phase:
+        parser.error("--ile-sample-psi-j conflicts with --internal-ile-rotate-phase")
 
 # The INI can override non-boolean CLI values, so validate the resolved request.
 if opts.internal_ile_q_time_pregrid_factor is not None:
@@ -1016,7 +1088,6 @@ if opts.ile_distance_prior:
     line += " --d-prior {} ".format(opts.ile_distance_prior)
 if opts.fix_bns_sky:
     line +=" --declination " + str(opts.declination) + " --right-ascension " + str(opts.right_ascension)
-    line = line.replace('--declination-cosine-sampler', '') # if we are pinning dec, we aren't using a cosine coordinate. Don't mess up.
 if opts.ile_force_gpu:
     line +=" --force-gpu-only "
 sur_location_prefix = "my_surrogates/nr_surrogates/"
@@ -1046,8 +1117,6 @@ if opts.internal_ile_interpolate_time:
     line += " --interpolate-time True "
 if not(opts.manual_extra_ile_args is None):
     line += " {} ".format(opts.manual_extra_ile_args)  # embed with space on each side, avoid collisions
-    if '--declination ' in opts.manual_extra_ile_args:   # if we are pinning dec, we aren't using a cosine coordinate. Don't mess up.
-        line = line.replace('--declination-cosine-sampler', '')
 if opts.internal_ile_force_adapt_all:
     line += " --force-adapt-all "
 if not(opts.ile_sampler_method is None):
@@ -1069,6 +1138,16 @@ if opts.internal_ile_srate_internal:
 # strictly the next argument only does anything at the extrinsic step, otherwis it is ignored
 if opts.internal_ile_srate_time_resampling:
     line += " --srate-resample-time-marginalization {} ".format(opts.internal_ile_srate_time_resampling)
+line = _equatorial_sky_pins(line)
+if opts.ile_sample_psi_j:
+    # Both the iterative and the final extrinsic workers inherit this line.
+    flags = _psi_j_ile_flags(line, parser)
+    if "--use-gwsignal" in flags and opts.approx != "SEOBNRv5PHM":
+        parser.error("--ile-sample-psi-j supports GWSignal only for SEOBNRv5PHM")
+    for flag in ("--time-marginalization", "--vectorized", "--gpu", "--force-xpy", "--sample-psi-j"):
+        if flag not in flags:
+            line += " " + flag + " "
+
 if eccentric_phase_pipeline.requested(opts):
     eccentric_phase_policy.check_final_ile(eccentric_phase_build,line)
 # Check the final bytes, including manual arguments and helper/version skew.

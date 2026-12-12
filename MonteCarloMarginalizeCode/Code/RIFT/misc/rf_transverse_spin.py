@@ -92,7 +92,7 @@ def extract_physical(name, m1, m2, s1, s2, frequency):
     return values[names.index(name)]
 
 
-def convert(x, coord_names, low_level_coord_names, frequency, converter, **kwargs):
+def convert(x, coord_names, low_level_coord_names, frequency, converter, solar_mass_si=None, **kwargs):
     """Array conversion for coord_names that include chart coordinates; converter does the rest."""
     if frequency is None or not np.isfinite(frequency) or frequency <= 0:
         raise ValueError('geometric4 coordinates require a finite positive fref')
@@ -100,11 +100,14 @@ def convert(x, coord_names, low_level_coord_names, frequency, converter, **kwarg
         raise ValueError('Do not mix geometric4 radius and phase-excess coordinates')
     names = PHASE_EXCESS_NAMES if 'rf_phase_excess' in coord_names else GEOMETRIC4_NAMES
     base = [p for p in coord_names if p not in names]
-    native = converter(x, coord_names=base, low_level_coord_names=low_level_coord_names, **kwargs)
+    native = converter(x, coord_names=base, low_level_coord_names=low_level_coord_names,
+                       fref=frequency, **kwargs)
     physical_names = ['m1','m2','s1x','s1y','s1z','s2x','s2y','s2z']
     # Avoid native per-row fallback for aligned components in the standard spherical
     # sampler. Use exactly chi*cos(theta); native converter still owns masses/Kerr.
-    spherical = all(p in low_level_coord_names for p in
+    # If a joint table already has Cartesian components, use them for
+    # both charts even when spherical summaries are present as well.
+    spherical = solar_mass_si is None and all(p in low_level_coord_names for p in
         ('chi1','chi2','cos_theta1','cos_theta2','phi1','phi2'))
     if spherical:
         requested = [p for p in physical_names if p not in ('s1z','s2z')]
@@ -121,6 +124,10 @@ def convert(x, coord_names, low_level_coord_names, frequency, converter, **kwarg
     else:
         physical = converter(x, coord_names=physical_names,
             low_level_coord_names=low_level_coord_names, **kwargs)
+    # Joint polarization tables may carry SI masses. Geometric4 takes
+    # solar masses, including for the frequency-dependent phase excess.
+    if solar_mass_si is not None:
+        physical[physical[:, 0] > 1e10, :2] /= solar_mass_si
     # Native enforce_kerr conversion marks invalid rows with -inf. Preserve rejection
     # instead of letting one invalid proposal abort the entire valid prediction batch.
     valid = np.isfinite(physical).all(axis=1) & (physical[:,0]>0) & (physical[:,1]>0)

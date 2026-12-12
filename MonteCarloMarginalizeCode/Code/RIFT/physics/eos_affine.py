@@ -234,13 +234,18 @@ def convert_waveform_coordinates_with_eos_central(
     x_out = np.zeros((n_rows, len(coord_names)))
     log_weight = np.zeros(n_rows)
     branch_ids = np.full((n_rows, 2), NO_BRANCH, dtype=int)
+    row_options, order, valid_mass = lalsimutils._projected_psi_row_setup(x_in, coord_names, low_level_coord_names, fref)
+    if fref is not None:
+        row_options['fref'] = fref
     for row in range(n_rows):
-        P = lalsimutils.ChooseWaveformParams()
-        if fref is not None:
-            P.fref = fref
+        if valid_mass is not None and not valid_mass[row]:
+            x_out[row] = -np.inf
+            continue
+        P = lalsimutils.ChooseWaveformParams(**row_options)
         # As in the mass path: P.m1, P.m2 are in Msun here.
         passthrough = {}
-        for indx, name in enumerate(low_level_coord_names):
+        for indx in order:
+            name = low_level_coord_names[indx]
             if name == 'chi_pavg':
                 passthrough[name] = x_in[row, indx]
                 continue   # auxiliary sampling coordinate; never assigned (as in CIP's export loop)

@@ -351,6 +351,9 @@ valid_params = ['m1', 'm2', 's1x', 's1y', 's1z', 's2x', 's2y', 's2z', 'chi1_perp
 #   - note we also provide for extrinsic: RA (phi), phiref, psi, just in case we need it in the future
 periodic_params = {'phi1':2*np.pi, 'phi2':2*np.pi, 'phi12':2*np.pi, 'phiref':2*np.pi, 'psi':np.pi, 'meanPerAno':2*np.pi, 'phi':2*np.pi, 'phiJL':2*np.pi, 'psiJ':2*np.pi}
 
+# Derived only, for joint fits with explicit orientation columns.
+projected_psi_names = ('psiJ_projected', 'cos_2psiJ_projected', 'sin_2psiJ_projected')
+periodic_params['psiJ_projected'] = np.pi
 rf_transverse_param_names = ('rf_total_perp','rf_total_azimuth','rf_residual_parallel','rf_residual_perpendicular','rf_phase_excess')
 tex_dictionary  = {
  "mtot": r'$M$',
@@ -416,6 +419,9 @@ tex_dictionary  = {
   'distance':r'$d_L$',
   'mu1':r'$\mu_1$',
   'mu2':r'$\mu_2$',
+  'psiJ_projected':r'$\psi_J$',
+  'cos_2psiJ_projected':r'$\cos(2\psi_J)$',
+  'sin_2psiJ_projected':r'$\sin(2\psi_J)$',
   # geometric4 transverse-spin chart (RIFT.misc.rf_transverse_spin); depends on fref
   'rf_total_perp':r'$|S_\perp|/M^2$',
   'rf_total_azimuth':r'$\phi_{S_\perp}$',
@@ -1125,6 +1131,14 @@ class ChooseWaveformParams:
             zfac =self.s2x + 1j*self.s2y
             phi2 =  np.angle(zfac)
             return phi2
+        if p in projected_psi_names:
+            from RIFT.likelihood.psi_j import psi_j_from_l
+            if not (self.fref > 0 and np.isfinite(self.fref)):
+                raise ValueError("projected J requires positive fref")
+            angle = psi_j_from_l(self, self.incl, self.phiref, self.psi)
+            if p == 'psiJ_projected':
+                return angle % np.pi
+            return np.cos(2*angle) if p == 'cos_2psiJ_projected' else np.sin(2*angle)
         if p == 'psiJ':
             if self.fref == 0:
                 print( " Changing geometry requires a reference frequency ")
@@ -1703,7 +1717,9 @@ class ChooseWaveformParams:
         eta2 = eta*eta
         eta3= eta2*eta
         eta4=eta3*eta
-        delta = np.sqrt(1 - 4 * eta)
+        # The equivalent sqrt(1 - 4*eta) loses precision near equal
+        # masses and can have a negative argument even when m1 == m2.
+        delta = abs(self.m1 - self.m2) / M
         m1_prime = (1 + delta) / 2
         m2_prime = (1 - delta) / 2
         Sl = m1_prime ** 2 * self.s1z + m2_prime ** 2 * self.s2z
@@ -5304,6 +5320,48 @@ def chieff_aligned_spins(m1, m2, s1z, s2z, xi):
     return norm*(m1*xi + m2*chiminus), norm*(m2*xi - m1*chiminus)
 
 
+def _projected_psi_row_setup(x, names, columns, fref):
+    """Return constructor options, assignment order and an optional mass mask."""
+    indices = range(len(columns))
+    if not set(projected_psi_names).intersection(names):
+        return {}, indices, None
+    required = {'m1', 'm2', 'incl', 'phiref', 'psi', 's1x', 's1y', 's1z', 's2x', 's2y', 's2z'}
+    frequencies = {'fmin', 'fref'}
+    for name in required | frequencies:
+        if columns.count(name) > 1:
+            raise ValueError("duplicate joint polarization column: " + name)
+    missing = required.difference(columns)
+    if missing:
+        raise ValueError("missing joint polarization columns: " + ", ".join(sorted(missing)))
+    if 'fref' in columns:
+        freq = np.asarray(x)[:, columns.index('fref')]
+        # geometric4 evaluates at the keyword frequency, while assign_param
+        # uses the row. Never silently combine two different reference spins.
+        if fref is not None and not np.all(freq == fref):
+            raise ValueError("joint polarization fref column conflicts with fref argument")
+    elif fref is None:
+        raise ValueError("joint polarization conversion requires fref")
+    else:
+        freq = fref
+    if not np.isfinite(freq).all() or np.any(freq <= 0):
+        raise ValueError("joint polarization requires finite positive fref")
+    if 'fmin' in columns:
+        start = np.asarray(x)[:, columns.index('fmin')]
+        if not np.isfinite(start).all() or np.any(start < 0):
+            raise ValueError("joint polarization requires finite nonnegative fmin")
+    # Set frequencies before spin setters evaluate L. The default fmin
+    # must not override a lower fref. Skip redundant mass setters entirely:
+    # they can reorder the bodies or fail on single-precision eta.
+    derived = {'mc', 'eta', 'mtot', 'q', 'delta', 'delta_mc', 'log_mc'}
+    inputs = (i for i in indices if columns[i] not in derived)
+    order = sorted(inputs, key=lambda i: (columns[i] not in frequencies, columns[i] in required))
+    # A scalar projection raises on invalid masses. In a proposal batch
+    # reject only that draw, including when a BH is exempt from EOS bounds.
+    masses = np.asarray(x)[:, [columns.index('m1'), columns.index('m2')]]
+    valid = np.all(np.isfinite(masses) & (masses > 0), axis=1)
+    return dict(fmin=0., fref=fref if fref is not None else 0.), order, valid
+
+
 def convert_waveform_coordinates(x_in,coord_names=['mc', 'eta'],low_level_coord_names=['m1','m2'],enforce_kerr=False,source_redshift=0,fref=None):
     """
     A wrapper for ChooseWaveformParams() 's coordinate tools (extract_param, assign_param) providing array-formatted coordinate changes.  BE VERY CAREFUL, because coordinates may be defined inconsistently (e.g., holding different variables constant: M and eta, or mc and q).  Note that if ChooseWaveformParam structuers are built ,the loops can be quite slow
@@ -5317,7 +5375,8 @@ def convert_waveform_coordinates(x_in,coord_names=['mc', 'eta'],low_level_coord_
     if set(rf_transverse_param_names).intersection(coord_names):
         from RIFT.misc import rf_transverse_spin
         return rf_transverse_spin.convert(x_in, list(coord_names), list(low_level_coord_names), fref,
-            convert_waveform_coordinates, enforce_kerr=enforce_kerr, source_redshift=source_redshift)
+            convert_waveform_coordinates, enforce_kerr=enforce_kerr, source_redshift=source_redshift,
+            solar_mass_si=lal.MSUN_SI if set(projected_psi_names).intersection(coord_names) else None)
     x_out = np.zeros( (len(x_in), len(coord_names) ) )
     kerr_violation_ring = None   # set by the vectorized in-plane block, which can end the conversion early
     # Source-frame input: move the mass coordinates to the detector frame ONCE, here, so every vectorized branch below
@@ -5805,14 +5864,18 @@ def convert_waveform_coordinates(x_in,coord_names=['mc', 'eta'],low_level_coord_
     if len(coord_names_reduced)<1:
         return x_out
 
+    row_options, order, valid_mass = _projected_psi_row_setup(x_in, coord_names_reduced, low_level_coord_names, fref)
     print(" Fallthrough to non-vector-coords for ", coord_names_reduced,low_level_coord_names)
     
     # note NO MASS CONVERSION here, because the fit is in solar mass units!
     for indx_out  in np.arange(len(x_in)):
         # Fresh P per row: assign_param reads the current state for some coordinates (mu1, mu2, q,
         # chi1_perp_bar, ...), so a reused P makes a row's output depend on the previous row.
-        P = ChooseWaveformParams()
-        for indx in np.arange(len(low_level_coord_names)):
+        if valid_mass is not None and not valid_mass[indx_out]:
+            x_out[indx_out] = -np.inf
+            continue
+        P = ChooseWaveformParams(**row_options)
+        for indx in order:
             if low_level_coord_names[indx] != 'chi_pavg':
                 P.assign_param( low_level_coord_names[indx], x_in[indx_out,indx])            
         # Apply redshift: assume input is source-frame mass, convert m1 -> m1(1+z) = m1_z, as fit used detector frame
@@ -5839,13 +5902,17 @@ def convert_waveform_coordinates_with_eos(x_in,coord_names=['mc', 'eta'],low_lev
         print( " - Failed to load EOSManager - ")  # this will occur at the start
     assert not (eos_class==None)
     x_out = np.zeros( (len(x_in), len(coord_names) ) )
+    row_options, order, valid_mass = _projected_psi_row_setup(x_in, coord_names, low_level_coord_names, fref)
+    if fref is not None:
+        row_options['fref'] = fref
     for indx_out  in np.arange(len(x_in)):
-        P = ChooseWaveformParams()  # fresh per row, as in convert_waveform_coordinates
-        if fref is not None:
-            P.fref = fref  # Match the reference frequency used for training coordinates.
+        if valid_mass is not None and not valid_mass[indx_out]:
+            x_out[indx_out] = -np.inf
+            continue
+        P = ChooseWaveformParams(**row_options)
         # WARNING UNUSUAL CONVENTION
         #   note, P.m1, P.m2 in Msun units here
-        for indx in np.arange(len(low_level_coord_names)):
+        for indx in order:
             P.assign_param( low_level_coord_names[indx], x_in[indx_out,indx])
         # Impose EOS, unless no_matter1
         if no_matter1:
@@ -5926,8 +5993,8 @@ def RangeProtectReduce(fn,val):
 def symmetry_sign_exchange(coord_names):
     P=ChooseWaveformParams()
     P.randomize()
-    if set(rf_transverse_param_names).intersection(coord_names) and not (P.fref and P.fref > 0):
-        P.fref = 20.   # rf_* need a reference frequency; exchange parity does not depend on it
+    if set(rf_transverse_param_names + projected_psi_names).intersection(coord_names) and not (P.fref and P.fref > 0):
+        P.fref = 20.   # these features need a reference frequency; exchange parity does not depend on it
 
     sig_list = []
     for indx in np.arange(len(coord_names)):

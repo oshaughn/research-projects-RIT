@@ -300,6 +300,11 @@ integration_params.add_option("--limit-right-ascension",default=None,help="Restr
 integration_params.add_option("--limit-declination",default=None,help="Restrict declination sampling AND prior to 'LO,HI' [rad].  Always given in radians of DECLINATION: with --declination-cosine-sampler the box is transformed internally to the sampled coordinate sin(dec).  Not compatible with --internal-sky-network-coordinates.")
 integration_params.add_option("--limit-inclination",default=None,help="Restrict inclination sampling AND prior to 'LO,HI' [rad].  Always given in radians of INCLINATION: with --inclination-cosine-sampler the box is transformed internally to the sampled coordinate cos(iota), which reverses the limit order.")
 integration_params.add_option("--limit-psi",default=None,help="Restrict polarization psi sampling AND prior to 'LO,HI' [rad].")
+integration_params.add_option("--sample-psi-j", action="store_true", default=False,
+    help="AV NoLoop: sample polarization about projected J at max(fref, fmin), "
+         "using the same uniform prior. Enable adaptation for polarization and orbital phase. "
+         "Requires explicit orbital phase and L-frame modes (for XPHM, XO4a and XPNR "
+         "pass --internal-waveform-fd-L-frame). Outputs retain physical L-frame psi.")
 integration_params.add_option("--internal-rotate-phase", action='store_true',help="If specified, the integration sampler uses phase_p ==phi+psi and phase_m == phi-psi as sampling coordinates, both ranging from 0 to 4 pi.  The prior is twice as large.")
 integration_params.add_option("--internal-sky-network-coordinates",action='store_true',help="If specified, perform integration in sky coordinates aligned with the first two IFOs provided")
 integration_params.add_option("--internal-sky-network-coordinates-raw",action='store_true',help="If specified, does not attempt to organize IFO network sensibly, uses them AS PROVIDED IN ORDER.")
@@ -394,6 +399,17 @@ def _validate_sampler_selection(opts):
 
 
 opts, args = optp.parse_args(_normalize_interpolate_time_argv(sys.argv[1:]))
+
+# Command-line sky pins are equatorial angles, even for direct ILE calls.
+# A network rotation couples both angles, so a single pin rules it out.
+if opts.internal_sky_network_coordinates and (opts.right_ascension is not None or opts.declination is not None):
+    print("Disabling --internal-sky-network-coordinates for an equatorial sky pin")
+    opts.internal_sky_network_coordinates = False
+    opts.internal_sky_network_coordinates_raw = False
+if opts.declination_cosine_sampler and opts.declination is not None:
+    print("Disabling --declination-cosine-sampler for a declination pin in radians")
+    opts.declination_cosine_sampler = False
+
 if opts.precompute_batch_size < 1:
     optp.error('--precompute-batch-size must be positive')
 if not opts.log_noise_evidence_only:
@@ -545,6 +561,31 @@ if opts.gpu and xpy_default is numpy:
     opts.gpu=False
     if opts.force_xpy:
         opts.gpu=True
+
+if opts.sample_psi_j:
+    # The full-circle translation at fixed intrinsic parameters, iota and
+    # phi_orb turns a physical psi pin or box into a moving constraint.
+    _psi_j_missing = [name for name, ok in (
+        ("--time-marginalization --vectorized --gpu --force-xpy",
+         opts.time_marginalization and opts.vectorized and opts.gpu and opts.force_xpy),
+        ("--sampler-method AV", opts.sampler_method == "AV"),
+        ("finite positive --reference-freq", np.isfinite(opts.reference_freq) and opts.reference_freq > 0),
+        ("explicit orbital phase", not (opts.distance_marginalization and lookup_table["phase_marginalization"])),
+        ("full sampled psi (no --psi or --limit-psi)", opts.psi is None and opts.limit_psi is None),
+        ("no --internal-rotate-phase", not opts.internal_rotate_phase),
+        ("no --inclination pin with --inclination-cosine-sampler",
+         opts.inclination is None or not opts.inclination_cosine_sampler),
+        ("angle adaptation (no --no-adapt)", not opts.no_adapt),
+        ("standard NoLoop evaluation", not (opts.zero_likelihood or opts.maximize_only or
+         opts.rom_integrate_intrinsic or opts.log_noise_evidence_only)),
+        ("native LAL modes or SEOBNRv5PHM via GWSignal", not (opts.nr_group or opts.nr_lookup or opts.nr_hybrid_use or
+         opts.nr_use_provided_strain or opts.nr_perturbative_extraction or
+         opts.nr_perturbative_extraction_full or opts.rom_group or opts.rom_use_basis or
+         opts.use_external_EOB or (opts.use_gwsignal and opts.approximant != "SEOBNRv5PHM") or
+         (opts.internal_waveform_extra_kwargs and not opts.use_gwsignal))),
+    ) if not ok]
+    if _psi_j_missing:
+        raise ValueError("--sample-psi-j requires " + ", ".join(_psi_j_missing))
 
 # Validate the effective NoLoop selection after the cupy fallback has run.
 if opts._noloop_time_interp != 'nearest':
@@ -760,6 +801,17 @@ else:
     dist = factored_likelihood.distMpcRef * 1.e6 * lal.PC_SI
     )
  P_list= [P]
+
+if opts.sample_psi_j:
+    # The effective approximant can come from the input XML. Check every
+    # template before entering the per-event exception handler.
+    if not opts.internal_waveform_fd_L_frame and any(
+            row.approx in (lalsimutils.lalIMRPhenomXPHM, lalsimutils.lalIMRPhenomXO4a,
+                           lalsimutils.lalIMRPhenomXPNR) for row in P_list):
+        raise ValueError("--sample-psi-j requires --internal-waveform-fd-L-frame "
+                         "for IMRPhenomXPHM, IMRPhenomXO4a and IMRPhenomXPNR")
+    from RIFT.likelihood.psi_j import psi_l_from_j
+    print("  --sample-psi-j: sampling psi_J, evaluating and exporting psi_L")
 
 # User requested bounds for data segment
 if not (opts.data_start_time == None) and  not (opts.data_end_time == None):
@@ -1105,7 +1157,7 @@ sampler.add_parameter("psi",
     left_limit = param_limits["psi"][0], 
     right_limit = param_limits["psi"][1],
     prior_pdf = psi_prior_pdf,
-    adaptive_sampling=opts.internal_rotate_phase or opts.force_adapt_all)
+    adaptive_sampling=opts.internal_rotate_phase or opts.sample_psi_j or opts.force_adapt_all)
 
 #
 # Phi - orbital phase
@@ -1122,7 +1174,7 @@ if not (opts.distance_marginalization and lookup_table["phase_marginalization"])
         left_limit = param_limits["phi_orb"][0], 
         right_limit = param_limits["phi_orb"][1],
         prior_pdf = mcsampler.ret_uniform_samp_vector_alt(phi_orb_prior_range[0], phi_orb_prior_range[1]),
-        adaptive_sampling=opts.internal_rotate_phase or opts.force_adapt_all)
+        adaptive_sampling=opts.internal_rotate_phase or opts.sample_psi_j or opts.force_adapt_all)
 
 
 #
@@ -1977,6 +2029,8 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
                   distance = redshift_to_distance(distance)
 
                 P.psi = xpy_asarray_already(psi)
+                if opts.sample_psi_j:
+                  P.psi = psi_l_from_j(P, P.incl, P.phiref, P.psi, xpy=xpy_default)
                 P.dist = xpy_asarray_already(distance* 1.e6 * lalsimutils.lsu_PC) # luminosity distance
 
                 # rotate sky if needed
@@ -2126,6 +2180,8 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
                   else:
                     P.incl = xpy_default.asarray(inclination, dtype=np.float64)
                   P.psi = xpy_default.asarray(psi, dtype=np.float64)
+                  if opts.sample_psi_j:
+                    P.psi = psi_l_from_j(P, P.incl, P.phiref, P.psi, xpy=xpy_default)
                   P.dist = xpy_default.asarray(factored_likelihood.distMpcRef * 1.e6 * lalsimutils.lsu_PC,dtype=np.float64) # luminosity distance
 
                   # rotate sky if needed
@@ -2400,6 +2456,11 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
         psi_true = np.mod((samples['phi_orb'] - samples['psi'])/2., 2*np.pi)   # keep as 2 pi range, to be consistent with past work
         samples['psi']= psi_true
         samples['phi_orb'] = phi_orb_true
+      if opts.sample_psi_j:
+        # Convert only the serialization copy, after undoing cos(iota) and
+        # before the physical-coordinate time redraw. The sampler keeps its own chart.
+        samples["psi"] = psi_l_from_j(P, samples["inclination"], samples["phi_orb"],
+                                      samples["psi"])
       samples["polarization"] = samples["psi"]
       samples["coa_phase"] = samples["phi_orb"]        
       if ("declination", "right_ascension") in sampler.params:
