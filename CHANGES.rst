@@ -9,6 +9,11 @@ Development tree is rift_O4c.
     PR 270-272 adds per-worker CIP effective sample size overrides for
     intermediate and final groups.
     PR 267 fixes CI for maximum-likelihood waveform CLI startup on macOS ARM64.
+  - (rc1) PR 274 corrects XPHM and other FD-mode epochs using the actual
+    integer sample shift. PR 273 adds --ile-sample-psi-j for opt-in AV
+    sampling of polarization relative to projected J in ILE and ILE_extr.
+    Outputs retain L-frame polarization. PR 273 also preserves equatorial
+    sky coordinates when right ascension or declination is fixed.
 
 0.0.17.15
 ---------
