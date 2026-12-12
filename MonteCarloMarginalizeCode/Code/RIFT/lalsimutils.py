@@ -3453,10 +3453,10 @@ def hlmoft(P, Lmax=2,nr_polarization_convention=False, fixed_tapering=False, sil
           # Phase factors: see crazy conventions in https://git.ligo.org/lscsoft/lalsuite/-/blob/master/lalsimulation/lib/LALSimInspiral.c
           if True: #P.approx == lalIMRPhenomXHM or P.approx == lalIMRPhenomHM:
               hlmsT[mode].data.data = -1*hlmsT[mode].data.data   # shifts polarization angle
-          # Assume fourier transform is CENTERED.  This makes sure any ringdown dies out. In practice, too pessimistic .. better to be asymmetric
-          factor_centering = fd_centering_factor   # not clear it works right if we shift it
-          hlmsT[mode].data.data = np.roll(hlmsT[mode].data.data,-int(hlmsT[mode].data.length*(1-factor_centering)))  
-          hlmsT[mode].epoch = -(hlmsT[mode].data.length*hlmsT[mode].deltaT)*(factor_centering)
+          # Label time zero at the sample selected by the integer roll.
+          n_roll = int(hlmsT[mode].data.length*(1-fd_centering_factor))
+          hlmsT[mode].data.data = np.roll(hlmsT[mode].data.data, -n_roll)
+          hlmsT[mode].epoch = -(hlmsT[mode].data.length - n_roll)*hlmsT[mode].deltaT
           if not(no_condition):
               # Taper at the start of the segment
               hlmsT[mode].data.data[:ntaper]*=vectaper
