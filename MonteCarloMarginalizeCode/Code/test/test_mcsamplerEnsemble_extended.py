@@ -28,9 +28,11 @@ parser.add_option("--no-adapt",action='store_true')
 parser.add_option("--floor-level",default=0.0,type=float)
 parser.add_option("--n-chunk",default=10000,type=int)
 parser.add_option("--verbose",action='store_true')
+parser.add_option("--seed",default=123456,type=int)
 opts, args = parser.parse_args()
 
 verbose=opts.verbose
+np.random.seed(opts.seed)
 
 tempering_exp =0.1
 
@@ -120,19 +122,24 @@ else:
 integral_1b, var_1b, eff_samp_1b, _ = samplerAC.integrate(infunc, *params, 
         no_protect_names=True, nmax=nmax, save_intg=True,verbose=verbose,use_lnL=use_lnL,**extra_args)
 if use_lnL:
-    rel_error = np.exp(var_1b/2 - integral_1b) # I think ...
-    integral_1b = np.exp(integral_1b)
-else:
-    rel_error = np.sqrt(var_1b)/integral_1b
+    # The log API returns log(integral) and log(variance).
+    integral_1b, var_1b = np.exp(integral_1b), np.exp(var_1b)
+rel_error = np.sqrt(var_1b)/integral_1b
 print(" AC {} {} {} ".format(integral_1b, rel_error, eff_samp_1b))
 print(" --- finished AC --")
 integral_2, var_2, eff_samp_2, _ = samplerEnsemble.integrate(infunc, *params, 
         min_iter=n_iters, max_iter=n_iters, correlate_all_dims=True, n_comp=n_comp,super_verbose=False,verbose=verbose,use_lnL=use_lnL,return_lnI=return_lnI,**extra_args)
-if return_lnI and use_lnL:
-    rel_error_2 = np.exp(var_2/2 - integral_2)
-    integral_2 = np.exp(integral_2)
-else:
-    rel_error_2 = np.sqrt(var_2)/integral_2
+if return_lnI:
+    integral_2, var_2 = np.exp(integral_2), np.exp(var_2)
+rel_error_2 = np.sqrt(var_2)/integral_2
+if opts.as_test and not opts.no_adapt and n_iters > 1:
+    # After a failed GMM draw the ensemble can reset to uniform sampling
+    # and still get the integral right. Check the proposals actually used.
+    density = samplerEnsemble._rvs["joint_s_prior"]
+    if not np.all(np.isfinite(density) & (density > 0)):
+        raise SystemExit("FAIL GMM: invalid proposal density")
+    if density.size <= opts.n_chunk or np.ptp(density) == 0:
+        raise SystemExit("FAIL GMM: no draws from an adapted proposal")
 print(" GMM {} {} {} ".format(integral_2, rel_error_2, eff_samp_2))
 print(" --- finished GMM --")
 samplerAV.setup()
@@ -157,29 +164,28 @@ if samplerNF:
     print(" -- finished NF -- ")
 
 
-print(np.array([integral_1,integral_1b,integral_2,integral_3])*width**3)  # remove prior factor, should get result of normal over domain
-print(np.array([np.sqrt(var_1)/integral_1,np.sqrt(var_1b)/integral_1b,np.sqrt(var_2)/integral_2,np.sqrt(var_3)/integral_3]))  # relative error in each integral
-print(" AC/default ",  integral_1b/integral_1, np.sqrt(var_1)/integral_1)  # off by width**3
-print(" GMM/default ",integral_2/integral_1, np.sqrt(var_1)/integral_1, np.sqrt(var_2)/integral_2)
-print(" AV/default ",integral_3/integral_1, np.sqrt(var_1)/integral_1, np.sqrt(var_3)/integral_3)
+estimates = np.array([integral_1, integral_1b, integral_2, integral_3])
+variances = np.array([var_1, var_1b, var_2, var_3])
+if opts.as_test:
+    if not np.all(np.isfinite(estimates) & (estimates > 0)):
+        raise SystemExit(f"FAIL invalid integrals (default, AC, GMM, AV): {estimates}")
+    if not np.all(np.isfinite(variances) & (variances >= 0)):
+        raise SystemExit(f"FAIL invalid variances (default, AC, GMM, AV): {variances}")
+
+print(estimates * width**ndim)  # remove the uniform prior factor
+relative_errors = np.sqrt(variances) / estimates
+print(relative_errors)
+print("mu", mu)
+for i, name in enumerate(("AC", "GMM", "AV"), start=1):
+    # Independent estimates contribute in quadrature to the log ratio's
+    # uncertainty. Check deviations in both directions.
+    delta = np.log(estimates[i]) - np.log(estimates[0])
+    sigma = np.hypot(relative_errors[i], relative_errors[0])
+    print(f" {name}/default ", estimates[i]/estimates[0], "log ratio", delta, "sigma", sigma)
+    if opts.as_test and (not np.isfinite(sigma) or abs(delta) > 4 * sigma):
+        raise SystemExit(f"FAIL {name}: log ratio {delta} outside +/- {4 * sigma}")
 if has_nflow:
     print(" NF/default ",integral_4/integral_1, np.sqrt(var_1)/integral_1, np.sqrt(var_4)/integral_4)
-print("mu",mu)
-### CDFs
-
-sigma_fail =4
-if opts.as_test:
-    # remember var is a VARIANCE
-    if np.log(np.abs(integral_1b/integral_1)) > sigma_fail*np.sqrt(var_1)/integral_1:
-        print(" FAIL AC")
-        exit(1)
-    if np.log(np.abs(integral_2/integral_1)) > sigma_fail*np.sqrt(var_1+var_2)/integral_1:
-        print(" FAIL GMM ")
-        exit(1)
-    if np.log(np.abs(integral_3/integral_1)) > sigma_fail*np.sqrt(var_1+var_3)/integral_1:
-        print(" FAIL AV ")
-        exit(1)
-        
 
 if not(opts.save_plot):
     exit(0)
