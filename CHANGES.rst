@@ -14,6 +14,10 @@ Development tree is rift_O4c.
     sampling of polarization relative to projected J in ILE and ILE_extr.
     Outputs retain L-frame polarization. PR 273 also preserves equatorial
     sky coordinates when right ascension or declination is fixed.
+  - (rc2) PR 275 adds opt-in adaptive calibration reweighting at each
+    posterior sample's saved geocentric time. BasicIteration supports
+    batched jobs with Bilby calibration-envelope staging. The merge checks
+    batch coverage and provenance.
 
 0.0.17.15
 ---------
