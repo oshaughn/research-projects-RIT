@@ -212,7 +212,7 @@ parser.add(
     "--use_nested_samples", type=bool, default=False,
     help="Use nested samples with their weights to generate the samples. This significantly improves efficiency.")
 parser.add(
-    "--data-integration-window-half", default=0.1, type=float,
+    "--data-integration-window-half", default=None, type=float,
     help="Half-Interval over which the time marginalization is undertaken")
 parser.add(
     "--use_rift_samples", type=bool, default=False,
@@ -234,7 +234,33 @@ parser.add("--start_index", default=None, type=int)
 parser.add("--end_index", default=None, type=int)
 parser.add("--internal-use-normal-reweight", default=None, type=float)
 parser.add("--internal-use-common-cal-draws", action='store_true',help="By default, the code will use a different set of draws for each 'start_index', to avoid collisions accessing the same h5 file")
+parser.add("--adaptive-calibration", action="store_true",
+           help="Fit an independent calibration proposal on a small pilot subset.")
+parser.add("--adaptive-calibration-seed", type=int, default=0)
+parser.add("--adaptive-calibration-pilot-points", type=int, default=4)
+parser.add("--adaptive-calibration-pilot-curves", type=int, default=2000)
 args = parser.parse_args()
+
+if args.data_integration_window_half is None:
+    args.data_integration_window_half = 0.0 if args.adaptive_calibration else 0.1
+
+if args.adaptive_calibration:
+    from importlib.metadata import version
+    from RIFT.calmarg import postprocess
+
+    if args.data_integration_window_half or args.time_marginalization:
+        parser.error("Adaptive calibration evaluates the input source times without time marginalization.")
+    if not args.reevaluate_likelihood or args.internal_use_normal_reweight or args.use_nested_samples:
+        parser.error("Adaptive calibration requires native likelihood reevaluation on posterior samples.")
+    if args.internal_use_common_cal_draws:
+        parser.error("Adaptive calibration generates its own independent pilot and evaluation draws.")
+    if (args.adaptive_calibration_seed < 0 or args.adaptive_calibration_pilot_points < 1
+            or args.adaptive_calibration_pilot_curves < 2 or args.number_of_calibration_curves < 1):
+        parser.error("Adaptive calibration requires a nonnegative seed and positive draw and pilot counts.")
+    if ((args.start_index is not None and args.start_index < 0)
+            or (args.end_index is not None and args.end_index <= (args.start_index or 0))):
+        parser.error("Adaptive calibration requires a nonempty nonnegative source row range.")
+
 
 with open(args.data_dump_file, "rb") as data_file:
     data = pickle.load(data_file)
@@ -419,10 +445,16 @@ waveform_generator = bilby.gw.waveform_generator.WaveformGenerator(
 # Setting up the calibration priors given the spline files for each interferometer
 # This is used to generate draws of the calibration uncertainty from their prior
 priors = bilby.core.prior.PriorDict()
+envelopes = {}
 for ifo in ifos_for_reweighting:
     calibration_file_path = f'{spline_calibration_envelope_dict[ifo.name]}'
     if args.use_local_cal_files:
         calibration_file_path = './cal_envelopes/' + os.path.basename(calibration_file_path) # force local, specific name. Copied in place earlier
+    if args.adaptive_calibration and args.use_local_cal_files:
+        # The DAG stages Bilby ini envelopes using detector names.
+        staged = os.path.join("cal_envelopes", f"{ifo.name}.txt")
+        if os.path.isfile(staged):
+            calibration_file_path = staged
     ifo_calibration_priors = bilby.gw.prior.CalibrationPriorDict.from_envelope_file(
         calibration_file_path, ifo.minimum_frequency, ifo.maximum_frequency, 10,
         ifo.name, correction_type=correction_type_for_ifo(
@@ -437,6 +469,12 @@ for ifo in ifos_for_reweighting:
     #         ifo_calibration_priors[key] = bilby.core.prior.DeltaFunction(peak=0)
 
     priors.update(ifo_calibration_priors)
+    if args.adaptive_calibration:
+        envelopes[ifo.name] = dict(file=os.path.basename(calibration_file_path),
+                                   sha256=postprocess.sha256_file(calibration_file_path),
+                                   correction_type=correction_type_for_ifo(
+                                       calibration_correction_type, ifo.name,
+                                       parse_dict=bilby_pipe.utils.convert_string_to_dict))
 
 # Documentation: priors used for cal marg!  
 #   Important sanity check
@@ -475,6 +513,63 @@ original_likelihood = bilby.gw.GravitationalWaveTransient(
     interferometers=ifos, waveform_generator=waveform_generator,
     time_marginalization=args.data_integration_window_half,
     phase_marginalization=args.phase_marginalization, priors=marg_priors)
+
+if args.adaptive_calibration:
+    if result.posterior.empty:
+        raise ValueError("No source rows to reweight")
+    if ("geocent_time" not in result.posterior
+            or not np.all(np.isfinite(result.posterior["geocent_time"]))):
+        raise ValueError("Adaptive calibration requires a finite geocentric time for each source row")
+    first = start_index or 0
+    options = vars(args).copy()
+    for key in ("start_index", "end_index", "data_dump_file", "posterior_sample_file"):
+        del options[key]
+    identity = dict(schema=postprocess.SCHEMA_VERSION,
+                    posterior_sha256=postprocess.sha256_file(args.posterior_sample_file),
+                    dump_sha256=postprocess.sha256_file(args.data_dump_file),
+                    versions={name: version(name) for name in
+                              ("bilby", "bilby_pipe", "numpy", "scipy", "lalsuite")},
+                    source_sha256=postprocess.sha256_file(rift_source.__file__),
+                    worker_sha256=postprocess.sha256_file(__file__),
+                    estimator_sha256=postprocess.sha256_file(postprocess.__file__),
+                    fitter_sha256=postprocess.sha256_file(postprocess.adaptive.__file__),
+                    envelopes=envelopes, options=options)
+    if "recalib_index" in result.posterior:
+        raise ValueError("Adaptive calibration expects source samples without a fixed recalib_index")
+    prior = postprocess.bilby_prior_parameters(priors)
+    make_bank = postprocess.bilby_likelihood_factory(
+        original_likelihood, ifos_for_reweighting, waveform_generator, priors)
+    batch = postprocess.evaluate_batch(
+        result.posterior.to_dict("records"), original_likelihood, make_bank, prior,
+        seed=args.adaptive_calibration_seed, first=first,
+        pilot_points=args.adaptive_calibration_pilot_points,
+        pilot_curves=args.adaptive_calibration_pilot_curves,
+        evaluation_curves=args.number_of_calibration_curves,
+        draw_calibration=args.dump_cal_realization)
+    print(f"Inner calibration ESS median: {np.median(batch['inner_ess']):.6g}; "
+          f"largest curve share: {np.max(batch['largest_curve_share']):.6g}")
+    relative, _ = postprocess.normalized_source_weights(batch["log_weights"])
+    if start_index is not None or end_index is not None:
+        postprocess.write_batch(f"{outdir}/weight_files/adaptive_s{first}.npz", identity, first, batch)
+    else:
+        postprocess.write_batch(f"{outdir}/adaptive_calibration.npz", identity, first, batch)
+        postprocess.write_weights(f"{outdir}/weights.dat", batch["log_weights"])
+        # Resample the input source rows, including their original time column.
+        extension = os.path.splitext(args.posterior_sample_file)[1]
+        if extension == ".json":
+            source = bilby.core.result.read_in_result(args.posterior_sample_file)
+        else:
+            source = bilby.core.result.Result()
+            source.posterior = pd.DataFrame(np.genfromtxt(
+                args.posterior_sample_file, names=True, ndmin=1))
+        if args.dump_cal_realization:
+            cols = postprocess.calibration_columns(batch, len(source.posterior))
+            source.posterior = source.posterior.assign(**cols)
+        rng = np.random.default_rng(np.random.SeedSequence([args.adaptive_calibration_seed, 1]))
+        source.posterior = source.posterior.iloc[rng.random(len(relative)) < relative]
+        postprocess.write_posterior(f"{outdir}/reweighted_posterior_samples.dat",
+                                    source.posterior)
+    sys.exit(0)
 
 calibration_likelihood = bilby.gw.GravitationalWaveTransient(
     interferometers=ifos_for_reweighting, waveform_generator=copy(waveform_generator),
