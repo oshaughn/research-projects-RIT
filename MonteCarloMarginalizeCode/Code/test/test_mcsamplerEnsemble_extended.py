@@ -138,8 +138,14 @@ if opts.as_test and not opts.no_adapt and n_iters > 1:
     density = samplerEnsemble._rvs["joint_s_prior"]
     if not np.all(np.isfinite(density) & (density > 0)):
         raise SystemExit("FAIL GMM: invalid proposal density")
-    if density.size <= opts.n_chunk or np.ptp(density) == 0:
-        raise SystemExit("FAIL GMM: no draws from an adapted proposal")
+    # Only the first chunk should be uniform. A single successful refit
+    # can mask later resets if we check variation across the whole history.
+    if density.size <= opts.n_chunk or density.size % opts.n_chunk:
+        raise SystemExit("FAIL GMM: missing or incomplete adapted chunks")
+    chunks = density.reshape(-1, opts.n_chunk)
+    uniform = np.flatnonzero(np.ptp(chunks[1:], axis=1) == 0)
+    if uniform.size:
+        raise SystemExit(f"FAIL GMM: uniform proposal after adaptation in chunks {uniform + 2}")
 print(" GMM {} {} {} ".format(integral_2, rel_error_2, eff_samp_2))
 print(" --- finished GMM --")
 samplerAV.setup()
