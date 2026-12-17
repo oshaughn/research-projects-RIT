@@ -236,6 +236,8 @@ parser.add("--internal-use-normal-reweight", default=None, type=float)
 parser.add("--internal-use-common-cal-draws", action='store_true',help="By default, the code will use a different set of draws for each 'start_index', to avoid collisions accessing the same h5 file")
 parser.add("--adaptive-calibration", action="store_true",
            help="Fit an independent calibration proposal on a small pilot subset.")
+parser.add("--adaptive-expected-count", type=int,
+           help="Clip adaptive batches to the number of source rows requested by the DAG.")
 parser.add("--adaptive-calibration-seed", type=int, default=0)
 parser.add("--adaptive-calibration-pilot-points", type=int, default=4)
 parser.add("--adaptive-calibration-pilot-curves", type=int, default=2000)
@@ -267,6 +269,13 @@ with open(args.data_dump_file, "rb") as data_file:
 
 start_index = args.start_index
 end_index = args.end_index
+if args.adaptive_calibration and args.adaptive_expected_count is not None:
+    if start_index is None or end_index is None or args.adaptive_expected_count < 1:
+        parser.error("--adaptive-expected-count requires a positive count and an adaptive batch range.")
+    end_index = min(end_index, args.adaptive_expected_count)
+    if start_index >= end_index:
+        print("Stopping: no work beyond the requested source count")
+        sys.exit(0)
 
 key_swap_dict = None
 key_swap_dict_backwards = None

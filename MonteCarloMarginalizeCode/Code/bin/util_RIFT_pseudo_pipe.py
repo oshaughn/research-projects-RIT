@@ -1965,6 +1965,8 @@ if opts.calibration_reweighting:
         my_extra_string += " --adaptive-calibration "
     if opts.calibration_reweighting_initial_extra_args:
         my_extra_string+= ' {} '.format(opts.calibration_reweighting_initial_extra_args) # make sure to add spaces/padding
+    if opts.calibration_reweighting_adaptive and opts.calibration_reweighting_batchsize:
+        my_extra_string += f" --adaptive-expected-count {int(opts.n_output_samples_last)} "
     cmd += " --calibration-reweighting-initial-extra-args={} ".format(shlex.quote('  ' + my_extra_string))
 #if opts.internal_mitigate_fd_J_frame =="L_frame" and opts.use_gwsignal and not(opts.manual_extra_ile_args):
 #    cmd +=" --calibration-reweighting-initial-extra-args='--internal-waveform-fd-L-frame --use-gwsignal' "

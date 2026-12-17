@@ -61,6 +61,7 @@ def test_pseudo_pipe_osg_pickle_stages_envelopes(tmp_path, monkeypatch):
     assert "--time_marginalization" not in submit
     assert "./cal_envelopes" in submit and "transfer_output_files = weight_files" in submit
     assert "--start_index $(macrostartidx)" in submit
+    assert "--adaptive-expected-count 5" in submit
     for envelope in envelopes.iterdir():
         assert (run / "cal_envelopes" / envelope.name).read_bytes() == envelope.read_bytes()
     merge = (run / "CAL_REWEIGHT_COMBINE.sub").read_text()
@@ -232,3 +233,21 @@ def test_workers_retry_and_merge_at_saved_source_times(tmp_path):
     _run(args, tmp_path)
     assert (tmp_path / "adaptive_calibration.npz").is_file()
     assert resume.read_bytes() == legacy_resume
+
+
+
+def test_adaptive_worker_clips_partial_final_batch(tmp_path):
+    samples, dump = _input_files(tmp_path)
+    args = [BIN / "calibration_reweighting.py", "--posterior_sample_file", samples,
+            "--data_dump_file", dump, "--use_rift_samples", "True", "--fmin", "20",
+            "--adaptive-calibration", "--adaptive-calibration-pilot-curves", "32",
+            "--number_of_calibration_curves", "32", "--adaptive-expected-count", "2"]
+    _run(args + ["--start_index", 0, "--end_index", 1], tmp_path)
+    _run(args + ["--start_index", 1, "--end_index", 3], tmp_path)
+    # The collector produced all three rows, but the DAG requested only two.
+    weights = tmp_path / "weight_files"
+    with np.load(weights / "adaptive_s1.npz") as tail:
+        assert len(tail["log_weights"]) == 1
+    _run([BIN / "combine_weights_and_rejection_sample.py", samples, weights,
+          "--adaptive-calibration", "--adaptive-expected-count", "2"], tmp_path)
+    assert len(np.loadtxt(tmp_path / "weights.dat")) == 2
