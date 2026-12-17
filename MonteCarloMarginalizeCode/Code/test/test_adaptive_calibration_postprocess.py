@@ -266,3 +266,48 @@ def test_adaptive_worker_clips_partial_final_batch(tmp_path, monkeypatch):
     _run([BIN / "combine_weights_and_rejection_sample.py", samples, weights,
           "--adaptive-calibration", "--adaptive-expected-count", "2"], tmp_path)
     assert len(np.loadtxt(tmp_path / "weights.dat")) == 2
+
+
+def test_pseudo_pipe_osg_bilby_ini_stages_canonical_envelopes(tmp_path, monkeypatch):
+    from test_calmarg_extra_args_transport import _shim_path_dir
+
+    monkeypatch.setenv("SINGULARITY_RIFT_IMAGE", "/fake/rift.sif")
+    monkeypatch.setenv("SINGULARITY_BASE_EXE_DIR", "/usr/bin/")
+    stub = _shim_path_dir(tmp_path) / "bilby_pipe_generation"
+    stub.write_text("#!/bin/sh\nexit 1\n")
+    stub.chmod(0o755)
+
+    def setup(path):
+        ini = _ini(path, [
+            "calibration-reweighting-adaptive=True", "calibration-reweighting-osg=True",
+        ])
+        text = ini.read_text().replace("use_osg=False", "use_osg=True")
+        text = text.replace("use_osg_file_transfer=False", "use_osg_file_transfer=True")
+        text = text.replace("internal-truncate-files-for-osg-file-transfer=True",
+                            "internal-truncate-files-for-osg-file-transfer=False")
+        ini.write_text(text)
+        for detector in ("H1", "L1"):
+            (path / "cal" / f"{detector}.dat").write_text(f"{detector} envelope\n")
+        bilby_ini = path / "bilby.ini"
+        text = re.sub(r"^data-dict\s*=.*$", "data-dict = {H1:/dev/null,L1:/dev/null}",
+                      bilby_ini.read_text(), flags=re.M)
+        text = re.sub(
+            r"^spline-calibration-envelope-dict\s*=.*$",
+            f"spline-calibration-envelope-dict = {{H1: {path}/cal/H1.dat, L1: {path}/cal/L1.dat}}",
+            text, flags=re.M,
+        )
+        bilby_ini.write_text(text)
+        return ini
+
+    out, run = _build(tmp_path, "osg_bilby_ini", [
+        "--ile-no-gpu", "--ile-sampler-method", "AV", "--n-output-samples-last", "5",
+    ], setup)
+    submit_path = run / "Calib_reweight.sub"
+    assert out.returncode == 0 and submit_path.exists(), _failure_text(out.stdout)
+    submit = submit_path.read_text()
+    assert "--adaptive-calibration" in submit and "--time_marginalization" not in submit
+    assert "./cal_envelopes" in submit and "transfer_output_files = weight_files" in submit
+    assert "--adaptive-expected-count 5" in submit
+    assert {path.name for path in (run / "cal_envelopes").iterdir()} == {"H1.txt", "L1.txt"}
+    for ifo in ("H1", "L1"):
+        assert (run / "cal_envelopes" / f"{ifo}.txt").read_text() == f"{ifo} envelope\n"
