@@ -28,7 +28,8 @@ def calibration_cli_from_manual(manual, use_gwsignal=True):
                 and isinstance(n.test, ast.Attribute) and n.test.attr == 'calibration_reweighting'
                 and any(isinstance(c, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'my_extra_string'
                                                         for t in c.targets) for c in n.body))
-    opts = SimpleNamespace(calibration_reweighting=True, use_gwsignal=use_gwsignal,
+    opts = SimpleNamespace(calibration_reweighting=True, calibration_reweighting_adaptive=False,
+                           use_gwsignal=use_gwsignal,
                            assume_eccentric=False, manual_extra_ile_args=manual, use_ini=False,
                            internal_mitigate_fd_J_frame='L_frame', calibration_reweighting_initial_extra_args=None)
     scope = {'opts': opts, 'cmd': '', 'argparse': argparse, 'shlex': shlex, 'ast': ast}

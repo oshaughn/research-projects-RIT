@@ -1311,7 +1311,13 @@ fi;
 if opts.calibration_reweighting:
     # bilby ini must be created FIRST for correct operation  if writing cal envelopes
     if opts.bilby_ini_file:
-        pickle_job, pickle_job_name = dag_utils.write_bilby_pickle_sub(tag='Bilby_pickle',log_dir=None,bilby_ini_file=opts.bilby_ini_file,exe=opts.bilby_pickle_exe,universe='local',no_grid=no_worker_grid,cache_file=opts.cache_file,frames_dir=opts.frames_dir,ile_args=ile_args)
+        adaptive_calibration = "--adaptive-calibration" in shlex.split(
+            opts.calibration_reweighting_initial_extra_args or "")
+        pickle_job, pickle_job_name = dag_utils.write_bilby_pickle_sub(
+            tag="Bilby_pickle", log_dir=None, bilby_ini_file=opts.bilby_ini_file,
+            exe=opts.bilby_pickle_exe, universe="local", no_grid=no_worker_grid,
+            cache_file=opts.cache_file, frames_dir=opts.frames_dir, ile_args=ile_args,
+            normalize_calibration_envelopes=adaptive_calibration)
         pickle_job.set_log_file(opts.working_directory+"/pickle-$(cluster)-$(process).log")
         pickle_job.set_stderr_file(opts.working_directory+"/pickle-$(cluster)-$(process).err")
         pickle_job.set_stdout_file(opts.working_directory+"/pickle-$(cluster)-$(process).out")

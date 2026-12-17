@@ -2696,7 +2696,7 @@ def bilby_prior_dict_string_from_mc_q(mc_range,dmax_Mpc):
     out_str = "{" + out_str.rstrip() + "}"
     return out_str
 
-def write_bilby_pickle_sub(tag='Bilby_pickle', exe=None, universe='local', log_dir=None, ncopies=1,request_memory=4096,bilby_ini_file=None,no_grid=False,frames_dir=None,cache_file=None,ile_args=None,**kwargs):
+def write_bilby_pickle_sub(tag='Bilby_pickle', exe=None, universe='local', log_dir=None, ncopies=1,request_memory=4096,bilby_ini_file=None,no_grid=False,frames_dir=None,cache_file=None,ile_args=None,normalize_calibration_envelopes=False,**kwargs):
     """
     Write a submit file for launching a job to generate a pickle file based off a bilby ini file; needed for  reweight final posterior samples due to calibration uncertainty
     
@@ -2818,8 +2818,11 @@ def write_bilby_pickle_sub(tag='Bilby_pickle', exe=None, universe='local', log_d
         spline_dict = bilby_ish_string_to_dict(bilby_items['spline-calibration-envelope-dict'])
         if not os.path.exists('cal_envelopes'):
             os.mkdir('cal_envelopes')
-        for ifo in spline_dict:
-            shutil.copyfile(spline_dict[ifo], 'cal_envelopes/{}.txt'.format(ifo))
+        for ifo, envelope in spline_dict.items():
+            if normalize_calibration_envelopes:
+                ifo = ifo.strip().strip("'\"")
+                envelope = envelope.strip().strip("'\"")
+            shutil.copyfile(envelope, 'cal_envelopes/{}.txt'.format(ifo))
 
     # Other required settings from ILE
     # approximant: if ile_args present, ALWAYS parse it and set it that way, so we are consistent with our own analysis

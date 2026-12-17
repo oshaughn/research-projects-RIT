@@ -90,6 +90,10 @@ parser.add_argument("sample_file")
 parser.add_argument("weights_file_directory")
 parser.add_argument("--use-rift-samples", action="store_true",
                     help="Require corrected tidal weights when reweighting JSON with the RIFT source model.")
+parser.add_argument("--adaptive-calibration", action="store_true",
+                    help="Combine verified adaptive calibration batches.")
+parser.add_argument("--adaptive-expected-count", type=int,
+                    help="Requested source count for adaptive batches. Defaults to all rows.")
 parser.add_argument("resampling_args", nargs="*",
                     help="One positional token targets ESS; two allow sampling with replacement.")
 args = parser.parse_intermixed_args()
@@ -99,6 +103,28 @@ allow_alternate = bool(args.resampling_args)
 allow_duplicates = len(args.resampling_args) > 1
 
 outdir = os.path.dirname(os.path.abspath(sample_file))
+
+if args.adaptive_calibration:
+    from RIFT.calmarg import postprocess
+
+    result = load_input_posterior(sample_file)
+    log_weights, calibrations, seed = postprocess.load_batches(
+        weights_file_directory, sample_file, len(result.posterior), args.adaptive_expected_count)
+    result.posterior = result.posterior.iloc[:len(log_weights)].reset_index(drop=True)
+    if calibrations:
+        result.posterior = result.posterior.assign(**pd.concat(calibrations, ignore_index=True))
+    relative, probabilities = postprocess.normalized_source_weights(log_weights)
+    postprocess.write_weights(f"{outdir}/weights.dat", log_weights)
+    rng = np.random.default_rng(np.random.SeedSequence([seed, 1]))
+    if allow_alternate:
+        available = len(log_weights) if allow_duplicates else np.count_nonzero(probabilities)
+        count = min(available, int(1 / np.sum(probabilities**2)) + 1)
+        result.posterior = result.posterior.sample(
+            n=count, weights=probabilities, replace=allow_duplicates, random_state=rng)
+    else:
+        result.posterior = result.posterior.iloc[rng.random(len(relative)) < relative]
+    postprocess.write_posterior(f"{outdir}/reweighted_posterior_samples.dat", result.posterior)
+    raise SystemExit(0)
 
 legacy_weights = glob(os.path.join(weights_file_directory, "weights*dat"))
 tidal_weights = glob(os.path.join(weights_file_directory, "tidal_weights_s*e*.dat"))
