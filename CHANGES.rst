@@ -19,6 +19,8 @@ Development tree is rift_O4c.
     batched jobs with Bilby calibration-envelope staging. The merge checks
     batch coverage and provenance.
 
+Release is rc2.
+
 0.0.17.15
 ---------
 Development tree is rift_O4c.
