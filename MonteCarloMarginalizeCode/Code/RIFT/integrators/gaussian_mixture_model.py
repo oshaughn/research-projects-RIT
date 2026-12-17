@@ -76,7 +76,7 @@ class estimator:
         for index in range(self.k):
             mean = self.means[index]
             cov = self.covariances[index]
-            log_p = np.log(self.weights[index])
+            log_p = np.log(self.weights[index]) if self.weights[index] > 0 else -np.inf
             log_pdf = multivariate_normal.logpdf(x=sample_array, mean=mean, cov=cov, allow_singular=True) # (16.1.4)
             # note that allow_singular=True in the above line is probably really dumb and
             # terrible, but it seems to occasionally keep the whole thing from blowing up
@@ -92,30 +92,26 @@ class estimator:
         '''
         Maximization step
         '''
-        p_nk = np.exp(self.p_nk)
-        weights = np.sum(p_nk, axis=0)   # weight of a single component
+        # Normalize responsibilities per component *before* exponentiation.
+        # A small component can otherwise have zero total linear weight.
+        log_mass = logsumexp(self.p_nk, axis=0)
+        if not np.isfinite(logsumexp(log_mass)):
+            raise ValueError("No finite GMM responsibility mass")
         for index in range(self.k):
-          if self.adapt[index]:
-            # (16.1.6)
-            w = weights[index]   # should be 1 for a single component, note
-            p_k = p_nk[:,index]
-            mean = np.sum(np.multiply(sample_array, p_k[:,np.newaxis]), axis=0)
-            mean /= w
+            if not self.adapt[index] or not np.isfinite(log_mass[index]):
+                continue
+            weights = np.exp(self.p_nk[:, index] - log_mass[index])
+            mean = weights @ sample_array
             self.means[index] = mean
-            # (16.1.6)
+            # A component concentrated on a single point cannot estimate a
+            # full covariance. Keep its previous width until it has support.
+            if 1. / np.sum(weights**2) < self.d + 1:
+                continue
             diff = sample_array - mean
-            cov = np.dot((p_k[:,np.newaxis] * diff).T, diff) / w
-#            cov = np.cov(diff.T, aweights=p_k)/w   # don't reinvent the wheel
-#            if len(mean)<2:
-#                cov =np.array([[cov]])
-            # attempt to fix non-positive-semidefinite covariances
-            self.covariances[index] = self._near_psd(cov)
-            # (16.17)
-        weights /= np.sum(p_nk[:,self.adapt])
-        # if we are not adapting some of the gaussians, we need to renormalize again. Note the weight of the fixed item remains fixed!
-        weights /= np.sum(weights)
-        self.weights = weights
-
+            cov = (weights[:, None] * diff).T @ diff
+            if np.all(np.diag(cov) > 0):
+                self.covariances[index] = self._near_psd(cov)
+        self.weights = np.exp(log_mass - logsumexp(log_mass))
 
     def _tol(self, n):
         '''
@@ -326,15 +322,16 @@ class gmm:
             old_weight = self.weights[i]
             temp_weight = new_model.weights[j]
             denominator = (self.N * old_weight) + (M * temp_weight) # this shows up a lot so just compute it once
-            # start equation (6)
-            mean = (self.N * old_weight * old_mean) + (M * temp_weight * temp_mean)
-            mean /= denominator
-            # start equation (7)
-            cov1 = (self.N * old_weight * old_cov) + (M * temp_weight * temp_cov)
-            cov1 /= denominator
-            cov2 = (self.N * old_weight * old_mean * old_mean.T) + (M * temp_weight * temp_mean * temp_mean.T)
-            cov2 /= denominator
-            cov = cov1 + cov2 - mean * mean.T
+            if denominator == 0:
+                continue  # zero weight in both batches
+            # The between-batch term is a full outer product. Elementwise
+            # products of 1-D means broadcast a vector across every row and
+            # can make a valid covariance asymmetric.
+            fraction = M * temp_weight / denominator
+            delta = temp_mean - old_mean
+            mean = old_mean + fraction * delta
+            cov = ((1 - fraction) * old_cov + fraction * temp_cov
+                   + fraction * (1 - fraction) * np.outer(delta, delta))
             # check for positive-semidefinite
             cov = self._near_psd(cov)
             # start equation (8)
@@ -391,7 +388,7 @@ class gmm:
         sample_weights : np.ndarray
             Weights for samples
         '''
-        self.tempering_coeff /= 2
+        self.tempering_coeff = max(self.tempering_coeff / 2, 1e-12)
         new_model = estimator(self.k, self.max_iters, self.tempering_coeff)
         # Strip non-finite training data
         indx_ok = np.isfinite(log_sample_weights)  
@@ -400,94 +397,81 @@ class gmm:
         self._merge(new_model, M)
         self.N += M
 
-    def score(self, sample_array,assume_normalized=True):
-        '''
-        Score samples (i.e. calculate likelihood of each sample) under the current
-        model.
+    def _mixture_weights(self):
+        weights = np.asarray(self.weights, dtype=float).reshape(-1)
+        total = weights.sum()
+        if (weights.size != self.k or not np.isfinite(total)
+                or total <= 0 or np.any(weights < 0)):
+            raise ValueError("Invalid GMM component weights")
+        return weights / total
 
-        Note the bounds are stored *not* normalized, and we need to compensate for that.
-        Note the normalized bounds are always -1,1 ... but we won't hardcode that, in case normalization changes
-
-        Parameters
-        ----------
-        sample_array : np.ndarray
-            Array of samples to fit
-        bounds : np.ndarray
-            Bounds for samples, used for renormalizing scores
-        '''
-        n, d = sample_array.shape
+    def score(self, sample_array, assume_normalized=True):
+        """Density of the component-wise truncated mixture in physical units."""
+        x = self._normalize(sample_array)
+        n, d = x.shape
         scores = np.zeros(n)
-        sample_array = self._normalize(sample_array)
-        bounds_normalized = np.zeros(self.bounds.shape)
-        bounds_normalized= self._normalize(self.bounds.T).T
-        normalization_constant = 0.
-        for i in range(self.k):
-            w = self.weights[i]
-            mean = self.means[i]
+        lo, hi = -np.ones(d), np.ones(d)
+        for i, weight in enumerate(self._mixture_weights()):
+            if weight == 0:
+                continue
+            mean = np.asarray(self.means[i]).reshape(d)
             cov = self.covariances[i]
-            if(len(mean)>1):
-                scores += multivariate_normal.pdf(x=sample_array, mean=mean, cov=cov, allow_singular=True) * w
-                normalization_constant += w*mvnun(bounds_normalized[:,0], bounds_normalized[:,1], mean, cov)[0] # this function is very fast at integrating multivariate normal distributions
+            if d == 1:
+                sigma = np.sqrt(cov[0, 0])
+                pdf = norm.pdf(x[:, 0], loc=mean[0], scale=sigma)
+                # Reflect an upper-tail interval to avoid subtracting two
+                # CDFs rounded to one.
+                mu = abs(mean[0])
+                mass = norm.cdf((1 - mu) / sigma) - norm.cdf((-1 - mu) / sigma)
             else:
-                sigma2 = cov[0,0]
-                val = 1./np.sqrt(2*np.pi*sigma2) * np.exp( - 0.5*( sample_array[:,0] - mean[0])**2/sigma2)
-                scores += val * w
-                my_cdf = norm(loc=mean[0],scale=np.sqrt(sigma2)).cdf
-                normalization_constant += w*(my_cdf( bounds_normalized[0,1]) - my_cdf( bounds_normalized[0,0]))
-            # note that allow_singular=True in the above line is probably really dumb and
-            # terrible, but it seems to occasionally keep the whole thing from blowing up
-            # so it stays for now
-        # we need to renormalize the PDF
-        # to do this we sample from a full distribution (i.e. without truncation) and use the
-        # fraction of samples that fall inside the bounds to renormalize
-        #full_sample_array = self.sample(n, use_bounds=False)
-        #llim = np.rot90(self.bounds[:,[0]])
-        #rlim = np.rot90(self.bounds[:,[1]])
-        #n1 = np.greater(full_sample_array, llim).all(axis=1)
-        #n2 = np.less(full_sample_array, rlim).all(axis=1)
-        #normalize = np.array(np.logical_and(n1, n2)).flatten()
-        #m = float(np.sum(normalize)) / n
-        #scores /= m
-        scores /= normalization_constant
-        vol = np.prod(self.bounds[:,1] - self.bounds[:,0])
-        scores *= 2.0**d / vol # account for renormalization of dimensions
+                pdf = multivariate_normal.pdf(x, mean=mean, cov=cov)
+                mass = mvnun(lo, hi, mean, cov)[0]
+            if not np.isfinite(mass) or mass <= 0:
+                raise ValueError(f"GMM component {i} has no numerical mass inside the bounds")
+            # sample() selects a component first, then truncates that
+            # component. A single mixture-wide normalizer changes the weights.
+            scores += weight * (pdf / mass)
+
+        volume = np.prod(self.bounds[:, 1] - self.bounds[:, 0])
+        scores *= 2.0**d / volume
+        scores[np.any((x < -1) | (x > 1), axis=1)] = 0.
         return scores
 
     def sample(self, n, use_bounds=True):
-        '''
-        Draw samples from the current model, either with or without bounds
+        """Draw n rows, independently ordering the components for each group."""
+        # Residual allocation preserves E[count_i] = n * weight_i, including
+        # components smaller than one row. Never give all leftovers to the last.
+        expected = n * self._mixture_weights()
+        counts = np.floor(expected).astype(int)
+        remaining = n - counts.sum()
+        if remaining:
+            residual = expected - counts
+            counts += np.random.multinomial(remaining, residual / residual.sum())
 
-        Parameters
-        ----------
-        n : int
-            Number of samples to draw
-        bounds : np.ndarray
-            Bounds for samples
-        '''
-        sample_array = np.empty((n, self.d))
+        samples = np.empty((n, self.d))
+        bounds = np.tile([-1., 1.], (self.d, 1))
         start = 0
-        bounds = np.empty(self.bounds.shape)
-        bounds[:,0] = -1.0
-        bounds[:,1] = 1.0
-        for component in range(self.k):
-            w = self.weights[component]
-            mean = self.means[component]
-            cov = self.covariances[component]
-            num_samples = int(n * w)  # NOT a poisson draw, note : we draw exactly the expected number from each one (since we have a fixed number to fill)
-            if component == self.k - 1:
-                end = n
+        for i, count in enumerate(counts):
+            if count == 0:
+                continue
+            mean, cov = self.means[i], self.covariances[i]
+            if use_bounds:
+                draws = truncnorm.sample(mean, cov, bounds, count)
             else:
-                end = start + num_samples
-            try:
-                if not use_bounds:
-                    sample_array[start:end] = np.random.multivariate_normal(mean, cov, end - start)
-                else:
-                    sample_array[start:end] = truncnorm.sample(mean, cov, bounds, end - start)
-                start = end
-            except:
-                print('Exiting due to non-positive-semidefinite')
-                raise Exception("gmm covariance not positive-semidefinite")
-        return self._unnormalize(sample_array)
+                draws = np.random.multivariate_normal(mean, cov, count)
+            # In particular, a scalar False would broadcast to a whole
+            # component at the physical midpoint.
+            if (np.shape(draws) != (count, self.d) or not np.isrealobj(draws)
+                    or not np.all(np.isfinite(draws))):
+                raise ValueError(f"Invalid draw from GMM component {i}")
+            samples[start:start + count] = draws
+            start += count
+
+        # _sample joins different groups by row and multiplies their PDFs.
+        # Component-ordered rows would couple the groups even with independent RNGs.
+        if self.k > 1:
+            np.random.shuffle(samples)
+        return self._unnormalize(samples)
 
     def print_params(self):
         '''
