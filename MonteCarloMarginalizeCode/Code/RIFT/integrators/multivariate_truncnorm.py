@@ -1,105 +1,47 @@
-# -*- coding: utf-8 -*-
-'''
-Multivariate Truncnorm
-----------------------
-Draw samples from a truncated multivariate Gaussian distribution.
-'''
-from __future__ import print_function
-import itertools
+"""Draw samples from a multivariate normal restricted to an axis-aligned box."""
 import numpy as np
 from scipy.stats import truncnorm
-from time import time
-
-# Code adapted from http://www.aishack.in/tutorials/generating-multivariate-gaussian-random/
-
-def _get_corner_coords(bounds):
-    '''
-    Gets coordinates of corner points given bounds for each dimension
-    '''
-    d = len(bounds)
-    points = np.empty((2**d, d))
-    bounds = np.rot90(bounds)
-    i = np.matrix(list(itertools.product([0,1], repeat=d)))
-    index = 0
-    for slice in i:
-        t = np.diag(bounds[slice][0])
-        points[index] = t
-        index += 1
-    return points
 
 
 def _get_new_bounds(bounds, q):
-    '''
-    Finds smallest rectangular region that, when transformed, will contain the
-    desired rectangular sampling region
-    '''
-    r = q.I # inverse of transformation
-    d = len(bounds)
-    old_points = _get_corner_coords(bounds)
-    new_points = np.empty((2**d, d))
-    index = 0
-    for point in old_points:
-        new = np.dot(r, point)
-        new_points[index] = new
-        index += 1
-    new_bounds = np.empty((d, 2))
-    for dim in range(d):
-        new_bounds[dim][0] = min(new_points[:, dim])
-        new_bounds[dim][1] = max(new_points[:, dim])
-    return new_bounds
-
-
-def _get_multipliers(cov):
-    '''
-    Gets the linear transformation to shift samples
-    '''
-    [lam, sigma] = np.linalg.eig(cov)
-    lam = np.matrix(np.diag(np.sqrt(lam)))
-    q = np.matrix(sigma) * lam
-    return q
+    """Smallest enclosing box in whitened coordinates for x = q @ z."""
+    # Each row of inv(q) is linear in x. Pick the minimizing/maximizing
+    # endpoint independently per column instead of enumerating 2**d corners.
+    inverse = np.linalg.inv(q)
+    a = inverse * bounds[:, 0]
+    b = inverse * bounds[:, 1]
+    return np.column_stack((np.minimum(a, b).sum(axis=1),
+                            np.maximum(a, b).sum(axis=1)))
 
 
 def sample(mean, cov, bounds, n):
-    '''
-    Generate samples
-
-    Parameters
-    ----------
-    mean : np.ndarray
-        Mean of the distribution
-    cov : np.ndarray
-        Covariance matrix of the distribution
-    bounds : np.ndarray
-        Bounds for samples
-    n : int
-        Number of samples to draw
-
-    Returns
-    -------
-    np.ndarray
-        Array of samples
-    '''
-    mean = np.matrix(mean)
-    d = len(bounds)
-    q = _get_multipliers(cov)
-    new_bounds = _get_new_bounds(bounds - np.rot90(mean, -1), q)
-    llim_new = new_bounds[:,[0]]
-    rlim_new = new_bounds[:,[1]]
-    ret = np.empty((0, d))
-    iter = 0
-    while len(ret) < n:
-        samples = np.rot90(truncnorm.rvs(llim_new, rlim_new, loc=0, scale=1, size=(d, n)))
-        samples = np.rot90(np.inner(q, samples))
-        samples += mean
-        llim = np.rot90(bounds[:,[0]])
-        rlim = np.rot90(bounds[:,[1]])
-        replace1 = np.greater(samples, llim).all(axis=1)
-        replace2 = np.less(samples, rlim).all(axis=1)
-        replace = np.array(np.logical_and(replace1, replace2)).flatten()
-        to_append = samples[replace]
-        ret = np.append(ret, to_append, axis=0)
-        if iter > n:
-            print('Error sampling')
-            return False
-        iter += 1
-    return ret[:n]
+    """Draw n bounded rows or raise if the rejection budget is exhausted."""
+    mean = np.asarray(mean, dtype=float).reshape(-1)
+    bounds = np.asarray(bounds, dtype=float)
+    d = len(mean)
+    if bounds.shape != (d, 2) or not np.all(bounds[:, 0] < bounds[:, 1]):
+        raise ValueError("Expected one ordered pair of bounds per dimension")
+    eigenvalues, vectors = np.linalg.eigh(cov)
+    if not np.all(np.isfinite(eigenvalues) & (eigenvalues > 0)):
+        raise ValueError("Truncated Gaussian requires a positive definite covariance")
+    q = vectors * np.sqrt(eigenvalues)
+    lo, hi = _get_new_bounds(bounds - mean[:, None], q).T
+    result = np.empty((n, d))
+    filled = 0
+    # Small components may need many more than n retries. Bound both the
+    # total work and the size of a single allocation.
+    budget = max(10000, 256 * n)
+    batch = n
+    while filled < n and budget:
+        size = min(batch, budget, 65536)
+        z = truncnorm.rvs(lo, hi, size=(size, d))
+        x = z @ q.T + mean
+        valid = np.all((x > bounds[:, 0]) & (x < bounds[:, 1]), axis=1)
+        accepted = x[valid][:n - filled]
+        result[filled:filled + len(accepted)] = accepted
+        filled += len(accepted)
+        budget -= size
+        batch = max(n - filled, min(2 * size, 1024))
+    if filled != n:
+        raise RuntimeError(f"Truncated Gaussian rejection budget exhausted ({filled}/{n} accepted)")
+    return result
