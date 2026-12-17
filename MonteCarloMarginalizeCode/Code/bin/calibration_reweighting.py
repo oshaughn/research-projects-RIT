@@ -247,7 +247,9 @@ if args.data_integration_window_half is None:
     args.data_integration_window_half = 0.0 if args.adaptive_calibration else 0.1
 
 if args.adaptive_calibration:
-    from importlib.metadata import version
+    import lal
+    import lalsimulation
+    import scipy
     from RIFT.calmarg import postprocess
 
     if args.data_integration_window_half or args.time_marginalization:
@@ -536,8 +538,8 @@ if args.adaptive_calibration:
     identity = dict(schema=postprocess.SCHEMA_VERSION,
                     posterior_sha256=postprocess.sha256_file(args.posterior_sample_file),
                     dump_sha256=postprocess.sha256_file(args.data_dump_file),
-                    versions={name: version(name) for name in
-                              ("bilby", "bilby_pipe", "numpy", "scipy", "lalsuite")},
+                    versions={module.__name__: getattr(module, "__version__", None)
+                              for module in (bilby, bilby_pipe, np, scipy, lal, lalsimulation)},
                     source_sha256=postprocess.sha256_file(rift_source.__file__),
                     worker_sha256=postprocess.sha256_file(__file__),
                     estimator_sha256=postprocess.sha256_file(postprocess.__file__),

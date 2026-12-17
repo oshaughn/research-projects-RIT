@@ -236,7 +236,20 @@ def test_workers_retry_and_merge_at_saved_source_times(tmp_path):
 
 
 
-def test_adaptive_worker_clips_partial_final_batch(tmp_path):
+def test_adaptive_worker_clips_partial_final_batch(tmp_path, monkeypatch):
+    # Split conda/pixi LAL packages expose their SWIG modules without metadata
+    # for the optional lalsuite metapackage.
+    (tmp_path / "sitecustomize.py").write_text(
+        "from importlib import metadata\n"
+        "original = metadata.version\n"
+        "def version(name):\n"
+        "    if name == 'lalsuite':\n"
+        "        raise metadata.PackageNotFoundError(name)\n"
+        "    return original(name)\n"
+        "metadata.version = version\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(
+        [str(tmp_path), os.environ.get("PYTHONPATH", "")]))
     samples, dump = _input_files(tmp_path)
     args = [BIN / "calibration_reweighting.py", "--posterior_sample_file", samples,
             "--data_dump_file", dump, "--use_rift_samples", "True", "--fmin", "20",
@@ -248,6 +261,8 @@ def test_adaptive_worker_clips_partial_final_batch(tmp_path):
     weights = tmp_path / "weight_files"
     with np.load(weights / "adaptive_s1.npz") as tail:
         assert len(tail["log_weights"]) == 1
+        versions = json.loads(tail["identity"].item())["versions"]
+        assert versions["lal"] and versions["lalsimulation"]
     _run([BIN / "combine_weights_and_rejection_sample.py", samples, weights,
           "--adaptive-calibration", "--adaptive-expected-count", "2"], tmp_path)
     assert len(np.loadtxt(tmp_path / "weights.dat")) == 2
