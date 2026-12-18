@@ -21,6 +21,7 @@ built from the SWIG wrappings of LAL and LALSimulation.
 import sys
 import copy
 import types
+import warnings
 has_external_teobresum=False
 import os
 info_use_ext = True
@@ -514,20 +515,37 @@ class ChooseWaveformParams:
         return extra_params
 
     def to_lal_dict_extended(self,extra_args_dict=None):
-        """
-        to_lal_dict_extended:
-            Extended implementation, to address massive proliferation of options to control waveform version
-            See  https://git.ligo.org/lscsoft/bilby_pipe/-/merge_requests/371/diffs
+        """Build a LALDict with additional LALSimulation waveform options.
+
+        Extra keys are the suffixes of ``SimInspiralWaveformParamsInsert*``
+        functions. The base keys in ``_LAL_DICT_PARAMS`` use the values on
+        this object. Unknown extra keys warn by default, or raise ValueError
+        if ``RIFT_STRICT_LAL_WAVEFORM_ARGS=1``.
         """
         extra_params = self.to_lal_dict()
-        if extra_args_dict:
-            extra_keys = list(set(list(extra_args_dict)) - set(ChooseWaveformParams._LAL_DICT_PARAMS))  # list of new keys I need to find in lalsmulation
-            for key in extra_keys:
-                func = getattr(
-                    lalsim, "SimInspiralWaveformParamsInsert" + key, 0
-                    )
-                if func != 0:
-                    func(extra_params, extra_args_dict[key])
+        if not extra_args_dict:
+            return extra_params
+
+        unknown_keys = []
+        for key, value in extra_args_dict.items():
+            if key in ChooseWaveformParams._LAL_DICT_PARAMS:
+                continue
+            insert = getattr(lalsim, "SimInspiralWaveformParamsInsert" + key, None)
+            if callable(insert):
+                insert(extra_params, value)
+            else:
+                unknown_keys.append(key)
+
+        if unknown_keys:
+            keys = ", ".join(repr(key) for key in sorted(unknown_keys))
+            message = (
+                f"Unrecognized LALSimulation waveform arguments {keys}. "
+                "This LALSimulation build has no matching "
+                "SimInspiralWaveformParamsInsert function for these keys."
+            )
+            if os.environ.get("RIFT_STRICT_LAL_WAVEFORM_ARGS") == "1":
+                raise ValueError(message)
+            warnings.warn(f"{message} Ignoring these arguments.", RuntimeWarning)
         return extra_params
 
     def manual_copy(self):

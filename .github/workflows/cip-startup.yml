@@ -120,9 +120,12 @@ jobs:
       - name: Run optional public SEOBNRv6EHM waveform check
         # A missing public v6 backend is an expected skip, outside the no-skip gate.
         run: python -m pytest -q -rs MonteCarloMarginalizeCode/Code/test/test_seobnrv6ehm_availability.py
-      - name: Run Phenom L-frame convention regressions
+      - name: Run LAL waveform regressions
         run: |
-          python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_phenom_lframe_conventions.py MonteCarloMarginalizeCode/Code/test/test_imrpv2_mode_buffer_init.py
+          python -m pytest -q \
+            MonteCarloMarginalizeCode/Code/test/test_phenom_lframe_conventions.py \
+            MonteCarloMarginalizeCode/Code/test/test_imrpv2_mode_buffer_init.py \
+            MonteCarloMarginalizeCode/Code/test/test_lal_waveform_args.py
       - name: Run RIFT calibration-source conditioning and epoch regressions
         run: |
           python -m pip install bilby
