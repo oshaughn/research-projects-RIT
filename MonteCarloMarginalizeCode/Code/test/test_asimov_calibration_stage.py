@@ -20,21 +20,25 @@ def test_extr_uses_same_condor_options():
     assert options == {"ILE": "ile_condor_commands", "ILE_extr": "ile_condor_commands"}
 
 
-def test_pickle_and_remote_calibration(tmp_path, monkeypatch):
+@pytest.mark.parametrize("data", ["data-dict={H1:a,L1:b}\n", "data-dict=None\n", ""])
+def test_pickle_and_remote_calibration(tmp_path, monkeypatch, data):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RIFT_ASIMOV_STAGE_BILBY", "1")
     monkeypatch.setenv("RIFT_GETENV_OSG", "*RIFT*,OMP_NUM_THREADS")
     source = tmp_path / "source.ini"
-    text = ("channel-dict={H1:STRAIN,L1:STRAIN}\ndata-dict={H1:a,L1:b}\n"
+    text = ("channel-dict={H1:STRAIN,L1:STRAIN}\n" + data +
             f"spline-calibration-envelope-dict = {{ 'H1': '{tmp_path}/hanford.dat', L1: {tmp_path}/livingston.dat, }}\n")
     source.write_text(text)
     (tmp_path / "hanford.dat").write_text("H")
     (tmp_path / "livingston.dat").write_text("L")
-    job, _ = dag.write_bilby_pickle_sub(exe="/bin/true", bilby_ini_file=str(source))
+    job, _ = dag.write_bilby_pickle_sub(exe="/bin/true", bilby_ini_file=str(source),
+                                        cache_file="not-yet-built.cache")
     job.write_sub_file()
     private = tmp_path / "bilby-calibration.ini"
     assert str(private) in Path("Bilby_pickle.sub").read_text()
     assert source.read_text() == text
+    assert private.read_text().count("data-dict=") == 1
+    assert "--data-dict" not in Path("Bilby_pickle.sub").read_text()
     for detector in ("H1", "L1"):
         staged = tmp_path / "cal_envelopes" / (detector + ".txt")
         assert staged.read_text() == detector[0]

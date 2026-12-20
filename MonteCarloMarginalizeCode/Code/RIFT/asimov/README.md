@@ -145,8 +145,8 @@ sampler:
 
 Select one named Bilby dependency in `needs` or supply
 `sampler.likelihood.calibration.bilby ini file`. Use a flat Bilby INI with
-single-line `data-dict` and `spline-calibration-envelope-dict` entries and
-absolute envelope paths. The builder reserves a private INI in the new run,
+a single-line `spline-calibration-envelope-dict` and absolute envelope paths.
+The optional single-line `data-dict` can be `None`. The builder reserves a private INI in the new run,
 copies envelopes as `cal_envelopes/IFO.txt`, and binds data to the staged
 `local.cache`. The upstream INI is read-only. The submit host must provide
 `bilby_pipe_generation`. The CPU image must provide `calibration_reweighting.py`,

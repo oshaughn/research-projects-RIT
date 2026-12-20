@@ -505,7 +505,7 @@ class Rift(Pipeline):
                 raise ValueError("staged frames do not match the interferometers")
             for ifo in detectors:
                 envelope = root / "cal_envelopes" / (ifo + ".txt")
-                if not envelope.is_file() or not envelope.stat().st_size:
+                if envelope.resolve() != envelope or not envelope.is_file() or not envelope.stat().st_size:
                     raise ValueError("missing staged envelope for {}".format(ifo))
                 if not bind and not (root / (ifo + "-psd.xml.gz")).stat().st_size:
                     raise ValueError("empty staged PSD for {}".format(ifo))
@@ -513,30 +513,49 @@ class Rift(Pipeline):
             if ini.is_symlink() or ini.stat().st_nlink != 1:
                 raise ValueError("expected a private calibration INI")
             pickle_job = (root / "Bilby_pickle.sub").read_text()
-            if str(ini) not in pickle_job.split() or "--data-dict" in pickle_job:
+            if str(ini) not in pickle_job.replace('"', ' ').split() or "--data-dict" in pickle_job:
                 raise ValueError("Bilby job must use the staged INI without overriding data-dict")
             job = (root / "Calib_reweight.sub").read_text()
 
             def field(name):
                 value, = re.findall(r"(?im)^" + re.escape(name) + r"[ \t]*=[ \t]*(.*)$", job)
+                if not value.strip():
+                    raise ValueError("empty calibration field " + name)
                 return value.strip()
 
-            inputs = {Path(item.strip()).name for item in field("transfer_input_files").split(",")}
+            transfers = [Path(item.strip()) for item in field("transfer_input_files").split(",")]
+            inputs = {item.name for item in transfers}
+            envelopes = [item for item in transfers if item.name == "cal_envelopes"]
+            if len(envelopes) != 1 or (root / envelopes[0]).resolve() != root / "cal_envelopes":
+                raise ValueError("incorrect calibration envelope transfer")
             expected = {"cal_envelopes", "calmarg_data_dump.pickle", "extrinsic_posterior_samples.dat"}
             if (not expected.issubset(inputs) or field("should_transfer_files").upper() != "YES"
-                    or "--use_local_cal_files" not in field("arguments").split()
-                    or field("transfer_output_files") != "weight_files"):
+                    or "--use_local_cal_files" not in field("arguments").split()):
                 raise ValueError("incomplete calibration sandbox")
             if field("universe").lower() == "container":
                 field("container_image")
             else:
                 field("MY.SingularityImage")
-            merge = (root / "CAL_REWEIGHT_COMBINE.sub").read_text()
-            if "weight_files/" not in merge:
-                raise ValueError("missing calibration weight merge")
+            args = field("arguments").replace('"', ' ').split()
+            outputs = {name.strip() for name in field("transfer_output_files").split(",")}
+            merge = root / "CAL_REWEIGHT_COMBINE.sub"
+            if "--start_index" in args or "--end_index" in args:
+                if (not {"--start_index", "--end_index"}.issubset(args)
+                        or outputs != {"weight_files"} or "weight_files/" not in merge.read_text()):
+                    raise ValueError("missing calibration batch or weight merge")
+            else:
+                required = {"weights.dat", "reweighted_posterior_samples.dat"}
+                if "--dump_cal_realization" in args:
+                    required.add("weights.extended_posterior")
+                if outputs != required or merge.exists():
+                    raise ValueError("invalid single-job calibration outputs")
             data = ",".join("{}:{}".format(k, frames[k]) for k in sorted(frames))
             original = ini.read_text()
-            updated, count = re.subn(r"(?im)^data-dict[ \t]*=[^\n]*$",
+            staged = {ifo + ":" + str(root / "cal_envelopes" / (ifo + ".txt")) for ifo in detectors}
+            mappings = re.findall(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*\{([^\n]*)\}$", original)
+            if len(mappings) != 1 or sorted(mappings[0].split(",")) != sorted(staged):
+                raise ValueError("expected exactly the staged calibration envelopes")
+            updated, count = re.subn(r"(?im)^[ \t]*data-dict[ \t]*=[^\n]*$",
                                      lambda _: "data-dict={ " + data + ", }", original)
             if count != 1 or (not bind and original != updated):
                 raise ValueError("expected one data-dict matching the staged frames")

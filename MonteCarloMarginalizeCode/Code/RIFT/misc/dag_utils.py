@@ -2729,6 +2729,11 @@ def _stage_asimov_bilby_ini(source):
         staged = directory / (key + ".txt")
         shutil.copyfile(path, staged)
         mapping.append(f"{key}:{staged}")
+    keys = re.findall(r"(?im)^[ \t]*data-dict[ \t]*=", text)
+    if len(keys) > 1:
+        raise ValueError("Duplicate data-dict in Bilby input")
+    if not keys:
+        text += "\ndata-dict=None\n"
     private = root / "bilby-calibration.ini"
     with private.open("x") as output:
         output.write(pattern.sub(lambda _: "spline-calibration-envelope-dict={" + ",".join(mapping) + "}", text))
@@ -2803,7 +2808,9 @@ def write_bilby_pickle_sub(tag='Bilby_pickle', exe=None, universe='local', log_d
     for name in dict_names:
         if bilby_items[name] == 'None':
             del bilby_items[name]
-    if not('data-dict' in bilby_items):
+    # Staged Asimov runs bind frames from the final cache after the build.
+    # A fallback CLI override would supersede the private INI.
+    if not staged_ini and 'data-dict' not in bilby_items:
         bilby_data_dict = {}
         if cache_file:
             print(" calmarg: bilby ini file does not have data_dict, attempting to identify data from (host) directory: {} ".format(frames_dir))

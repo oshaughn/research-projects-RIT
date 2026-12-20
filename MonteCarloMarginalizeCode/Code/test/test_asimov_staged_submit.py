@@ -29,10 +29,11 @@ def staged(tmp_path):
     (tmp_path / "cal_envelopes/H1.txt").write_text("envelope")
     (tmp_path / "H1-psd.xml.gz").write_bytes(b"psd")
     ini = tmp_path / "bilby-calibration.ini"
-    ini.write_text("data-dict = {H1:old}\n")
+    ini.write_text("data-dict = None\n"
+                   f"spline-calibration-envelope-dict={{H1:{tmp_path}/cal_envelopes/H1.txt}}\n")
     (tmp_path / "Bilby_pickle.sub").write_text(f'arguments = " {ini} --dump x "\n')
     (tmp_path / "Calib_reweight.sub").write_text(
-        'arguments = " --use_local_cal_files "\nuniverse = container\ncontainer_image = cpu.sif\n'
+        'arguments = " --use_local_cal_files --start_index 0 --end_index 200 "\nuniverse = container\ncontainer_image = cpu.sif\n'
         "transfer_input_files = ./cal_envelopes,calmarg_data_dump.pickle,extrinsic_posterior_samples.dat\n"
         "transfer_output_files = weight_files\nshould_transfer_files = YES\n")
     (tmp_path / "CAL_REWEIGHT_COMBINE.sub").write_text('arguments = " weight_files/ "\n')
@@ -98,3 +99,27 @@ def test_no_submit_after_incomplete_staging(staged, tmp_path, monkeypatch, filen
     with pytest.raises(rift.PipelineException):
         staged.submit_dag()
     popen.assert_not_called()
+
+
+def test_reject_changed_envelope_on_retry(staged, tmp_path):
+    staged._check_staged_calibration(bind=True)
+    ini = tmp_path / "bilby-calibration.ini"
+    ini.write_text(ini.read_text().replace("H1.txt", "unrelated.txt"))
+    with pytest.raises(rift.PipelineException, match="staged calibration envelopes"):
+        staged._check_staged_calibration()
+
+
+@pytest.mark.parametrize("dump", [True, False])
+def test_single_job_outputs(staged, tmp_path, dump):
+    (tmp_path / "CAL_REWEIGHT_COMBINE.sub").unlink()
+    job = tmp_path / "Calib_reweight.sub"
+    args = "--dump_cal_realization" if dump else ""
+    job.write_text(job.read_text().replace("--start_index 0 --end_index 200", args))
+    with pytest.raises(rift.PipelineException, match="single-job calibration outputs"):
+        staged._check_staged_calibration(bind=True)
+    outputs = "weights.dat,reweighted_posterior_samples.dat"
+    if dump:
+        outputs += ",weights.extended_posterior"
+    job.write_text(job.read_text().replace("weight_files", outputs))
+    staged._check_staged_calibration(bind=True)
+    staged._check_staged_calibration()
