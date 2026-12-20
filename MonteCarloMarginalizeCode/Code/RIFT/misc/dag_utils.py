@@ -2650,7 +2650,9 @@ def write_calibration_uncertainty_reweighting_sub(tag='Calib_reweight', exe=None
             ile_job.add_opt(opt.replace("_", "-"), str(param))
 
     getenv_calmarg = 'PATH,PYTHONPATH,LIBRARY_PATH,LD_LIBRARY_PATH,*RIFT*' # local !
-    if not(default_getenv_value == 'True'):
+    if use_osg and 'RIFT_GETENV_OSG' in os.environ:
+        ile_job.add_condor_cmd('getenv', os.environ['RIFT_GETENV_OSG'])
+    elif not(default_getenv_value == 'True'):
         ile_job.add_condor_cmd('getenv', default_getenv_value)
     else:
         ile_job.add_condor_cmd('getenv', getenv_calmarg)
@@ -2696,6 +2698,43 @@ def bilby_prior_dict_string_from_mc_q(mc_range,dmax_Mpc):
     out_str = "{" + out_str.rstrip() + "}"
     return out_str
 
+def _stage_asimov_bilby_ini(source):
+    """Keep the pickle's envelope basenames identical to the OSG sandbox files."""
+    from pathlib import Path
+
+    text = Path(source).read_text()
+    pattern = re.compile(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*(\{[^\n]*\})[ \t]*$")
+    entries = pattern.findall(text)
+    if len(entries) != 1:
+        raise ValueError("Expected one single-line spline-calibration-envelope-dict")
+    envelopes = {}
+    for item in entries[0][1:-1].split(','):
+        if not item.strip():
+            continue
+        key, value = (part.strip().strip("'\"") for part in item.split(':', 1))
+        path = Path(value)
+        if not re.fullmatch(r'[A-Z][0-9]', key) or key in envelopes:
+            raise ValueError("Invalid or duplicate calibration detector: " + key)
+        if not path.is_absolute() or not path.is_file() or not path.stat().st_size:
+            raise ValueError("Missing or invalid calibration envelope: " + value)
+        envelopes[key] = path
+    if not envelopes:
+        raise ValueError("No calibration envelopes")
+
+    root = Path.cwd()
+    directory = root / "cal_envelopes"
+    directory.mkdir()
+    mapping = []
+    for key, path in envelopes.items():
+        staged = directory / (key + ".txt")
+        shutil.copyfile(path, staged)
+        mapping.append(f"{key}:{staged}")
+    private = root / "bilby-calibration.ini"
+    with private.open("x") as output:
+        output.write(pattern.sub(lambda _: "spline-calibration-envelope-dict={" + ",".join(mapping) + "}", text))
+    return str(private)
+
+
 def write_bilby_pickle_sub(tag='Bilby_pickle', exe=None, universe='local', log_dir=None, ncopies=1,request_memory=4096,bilby_ini_file=None,no_grid=False,frames_dir=None,cache_file=None,ile_args=None,normalize_calibration_envelopes=False,**kwargs):
     """
     Write a submit file for launching a job to generate a pickle file based off a bilby ini file; needed for  reweight final posterior samples due to calibration uncertainty
@@ -2734,6 +2773,9 @@ def write_bilby_pickle_sub(tag='Bilby_pickle', exe=None, universe='local', log_d
 
     # Add manual options for input, output.  Hopefully this all happens in order as needed, if not we will just concatenate
     # 
+    staged_ini = os.environ.get("RIFT_ASIMOV_STAGE_BILBY") == "1"
+    if staged_ini:
+        bilby_ini_file = _stage_asimov_bilby_ini(bilby_ini_file)
     ile_job.add_arg(str(bilby_ini_file)) # needs to be a bilby ini file for the particular event being analyzed
     ile_job.add_arg(' --data-dump-file calmarg/data/calmarg_data_dump.pickle')
 
@@ -2814,7 +2856,7 @@ def write_bilby_pickle_sub(tag='Bilby_pickle', exe=None, universe='local', log_d
             print(" ==== WARNING FALLTHROUGH : calmarg failed to pull out options  ===",bilby_data_dict,bilby_items)
 
     # make LOCAL COPIES OF CAL ENVELOPES with STANDARD NAMES - facilitate remote/OSG use
-    if 'spline-calibration-envelope-dict' in bilby_items:
+    if not staged_ini and 'spline-calibration-envelope-dict' in bilby_items:
         spline_dict = bilby_ish_string_to_dict(bilby_items['spline-calibration-envelope-dict'])
         if not os.path.exists('cal_envelopes'):
             os.mkdir('cal_envelopes')
