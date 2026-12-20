@@ -145,3 +145,25 @@ def test_o4c_pseudo_pipe_ledger_run_with_extrinsic_and_osg(tmp_path):
     bad = run_bounded(common + ["--use-ini", str(non_av_ini), "--use-rundir", str(tmp_path / "no_av")],
                       cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     assert bad.returncode != 0 and "--ledger-run on rift_O4c requires --ile-sampler-method AV" in bad.stdout
+
+    # Refuses --ile-no-gpu with --use-osg / --add-extrinsic
+    bad_nogpu = run_bounded(common + ["--use-ini", str(av_ini), "--use-rundir", str(tmp_path / "no_gpu"), "--ile-no-gpu"],
+                            cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert bad_nogpu.returncode != 0 and "requires GPUs" in bad_nogpu.stdout
+
+
+def test_o4c_time_interp_seeding_and_cupy_guards():
+    from RIFT.integrators import seeding
+    from RIFT.ledger.backends._cpu_precompute import TIME_INTERP_CHOICES, TIME_INTERP_DEFAULT, _resolve_time_interp
+    from RIFT.likelihood import vectorized_general_tools as vgt
+
+    assert TIME_INTERP_CHOICES == ("nearest", "cubic") and TIME_INTERP_DEFAULT == "nearest"
+    assert _resolve_time_interp(None, 1) == "nearest"
+    assert _resolve_time_interp(None, 2) == "cubic"
+    with pytest.raises(ValueError, match="nearest\\|cubic"):
+        _resolve_time_interp("sinc", 1)
+
+    status = seeding.seed_everything(7, verbose=False)
+    if not hasattr(vgt, "DETERMINISTIC_REDUCTIONS"):
+        assert status["gpu_reductions"] == "unsupported"
+        assert not hasattr(vgt, "DETERMINISTIC_REDUCTIONS")

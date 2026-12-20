@@ -201,8 +201,11 @@ def seed_everything(seed, verbose=True):
     # that RIFT.likelihood keeps no dependency on the integrators.
     try:
         from RIFT.likelihood import vectorized_general_tools as _vgt
-        _vgt.DETERMINISTIC_REDUCTIONS = True
-        status['gpu_reductions'] = 'deterministic'
+        if hasattr(_vgt, "DETERMINISTIC_REDUCTIONS"):
+            _vgt.DETERMINISTIC_REDUCTIONS = True
+            status['gpu_reductions'] = 'deterministic'
+        else:
+            status['gpu_reductions'] = 'unsupported'
     except Exception as e:
         status['gpu_reductions'] = 'failed: {}'.format(e)
 

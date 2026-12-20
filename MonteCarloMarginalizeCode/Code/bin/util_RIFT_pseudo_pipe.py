@@ -563,17 +563,20 @@ if opts.ledger_run:
             (opts.calibration_reweighting, "--calibration-reweighting"),
             (opts.distance_reweighting, "--distance-reweighting"),
             (bool(opts.archive_pesummary_label), "--archive-pesummary-label"),
+            (opts.internal_ile_check_good_enough, "--internal-ile-check-good-enough"),
         ) if flag
     ]
     if _ledger_bad:
         parser.error("--ledger-run is incompatible with: " + ", ".join(_ledger_bad))
     from RIFT.ledger import rundir as _ledger_rundir_check
     try:
-        _ledger_rundir_check.resolve_ledger_run_args(
+        _ledger_tr, _ledger_ex = _ledger_rundir_check.resolve_ledger_run_args(
             opts.ledger_run_args, add_extrinsic=bool(opts.add_extrinsic),
             use_osg=bool(opts.use_osg), pilots=int(opts.ledger_run_pilots))
     except SystemExit as _exc:
         parser.error(str(_exc))
+    if opts.ile_no_gpu and (opts.use_osg or opts.add_extrinsic or "cupy-noloop-2dsky" in _ledger_ex):
+        parser.error("--ledger-run with --use-osg, --add-extrinsic, or cupy-noloop-2dsky requires GPUs (cannot combine with --ile-no-gpu)")
 
 if opts.ile_copies <=0:
     raise Exception(" Must have 1 or more ILE instances per intrinsic point")
@@ -2029,7 +2032,7 @@ if opts.ledger_run:
     _ledger_mem = int(opts.internal_ile_request_memory or 4096)
     _ledger_disk = opts.internal_ile_request_disk or opts.internal_general_request_disk or "8G"
     _osg_pools = (os.environ.get("RIFT_LEDGER_OSG_POOLS")
-                  or ("IGWN" if (opts.use_osg and os.environ.get("LIGO_ACCOUNTING")) else None))
+                  or ("IGWN" if (opts.use_osg and not opts.use_osg_public and os.environ.get("LIGO_ACCOUNTING")) else None))
     _ledger_rundir.write_basic_ledger_workflow(
         os.getcwd(),
         ile_args_file="args_ile.txt",

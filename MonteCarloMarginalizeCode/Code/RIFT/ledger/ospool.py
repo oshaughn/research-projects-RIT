@@ -1188,7 +1188,8 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
     sub = os.path.join(d, "pilot.sub")
     with open(sub, "w") as f:
         f.write("\n".join(lines) + "\n")
-    rift_run = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "bin", "rift-run")
+    rift_run = (shutil.which("rift-run")
+                or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "bin", "rift-run"))
     cron = os.path.join(d, "station.cron")
     with open(cron, "w") as f:
         f.write("# Append to the crontab (crontab -l, add this line, install the whole text); never `crontab FILE`.\n")

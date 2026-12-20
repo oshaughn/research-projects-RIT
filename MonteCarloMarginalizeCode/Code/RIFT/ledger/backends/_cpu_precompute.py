@@ -20,8 +20,8 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-TIME_INTERP_CHOICES = ("nearest", "cubic", "sinc")
-TIME_INTERP_DEFAULT = "sinc"
+TIME_INTERP_CHOICES = ("nearest", "cubic")
+TIME_INTERP_DEFAULT = "nearest"
 Q_TIME_PREGRID_CHOICES = (1, 2, 4, 8)
 _TI_LEGACY_TRUTHY = ("1", "true", "t", "yes", "y", "on")
 _TI_LEGACY_FALSY = ("0", "false", "f", "no", "n", "off", "none")
@@ -105,7 +105,7 @@ def _resolve_time_interp(raw_interp: str | None, q_factor: int) -> str:
         resolved = "nearest"
     else:
         raise ValueError(
-            f"--interpolate-time: unrecognised value {raw_interp!r}; expected nearest|cubic|sinc"
+            f"--interpolate-time: unrecognised value {raw_interp!r}; expected nearest|cubic"
         )
     if q_factor > 1 and resolved != "cubic":
         raise ValueError(

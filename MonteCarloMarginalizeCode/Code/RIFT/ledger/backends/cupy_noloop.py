@@ -416,7 +416,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._event_cfg.get("event_time") is None:
             raise ValueError("CupyNoLoop2DSkyBackend requires --event-time")
         self._tref = float(self._event_cfg["event_time"])
-        self._deltaT = 1.0 / float(self._event_cfg["srate"])
+        srate_eff = self._event_cfg.get("srate_internal") or self._event_cfg["srate"]
+        self._deltaT = 1.0 / float(srate_eff)
         q_factor = int(self._event_cfg.get("q_time_pregrid_factor", 1))
         self._q_delta_t = (self._deltaT / q_factor) if q_factor > 1 else None
         self._detectors = tuple(sorted(self._event_cfg["channel_map"].keys()))
@@ -462,11 +463,12 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
         self._fl = fl
         self._ref_dist_si = float(fl.distMpcRef) * 1e6 * float(lal.PC_SI)
-        self._tvals_cp = fl.marginalization_time_grid(
-            float(self._event_cfg["data_integration_window_half"]),
-            self._deltaT,
-            xpy=cp,
-        )
+        _half_win = float(self._event_cfg["data_integration_window_half"])
+        if hasattr(fl, "marginalization_time_grid"):
+            self._tvals_cp = fl.marginalization_time_grid(_half_win, self._deltaT, xpy=cp)
+        else:
+            _npts = int(2.0 * _half_win / self._deltaT)
+            self._tvals_cp = (cp.arange(_npts, dtype=cp.float64) - (_npts // 2)) * float(self._deltaT)
         self._distmarg_fn = _build_distmarg_cupy(lut, self._event_cfg, float(fl.distMpcRef), cp)
         if self._R_net is not None:
             self._R_net_cp = cp.asarray(self._R_net, dtype=cp.float64)
@@ -911,6 +913,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._seed_everything(int(key_seed) & 0xFFFFFFFF, verbose=False)
 
         sampler = self._mcsampler_av.MCSampler()
+        sampler.xpy = cp
         adaptive = not bool(self._event_cfg.get("no_adapt", False))
 
         def _const_pdf(c: float):
