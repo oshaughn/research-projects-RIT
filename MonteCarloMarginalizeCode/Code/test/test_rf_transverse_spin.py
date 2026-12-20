@@ -222,8 +222,9 @@ def test_cip_explicit_transport_policy(values,expected,module_name):
     assert result==expected
 
 
-def test_calibration_condor_value_has_no_literal_shell_quotes():
-    import ast, shlex
+@pytest.mark.parametrize("osg", [False, True])
+def test_calibration_condor_value_has_no_literal_shell_quotes(osg, tmp_path, monkeypatch):
+    import ast, os, shlex
     from types import SimpleNamespace
     source=(CODE/'bin/create_event_parameter_pipeline_BasicIteration').read_text()
     tree=ast.parse(source)
@@ -236,7 +237,15 @@ def test_calibration_condor_value_has_no_literal_shell_quotes():
     namespace={};exec(compile(ast.Module(body=definitions,type_ignores=[]),'condor-quote','exec'),namespace)
     value=" --extra-waveform-kwargs \"{'fd_alignment_postevent_time': None, 'fd_centering_factor': 0.75}\" --fref 20 --internal-waveform-fd-L-frame "
     args=[]
-    environment={'opts':SimpleNamespace(calibration_reweighting_initial_extra_args=value),'shlex':shlex,'dag_utils':SimpleNamespace(quote_arguments=namespace['quote_arguments']),'calibration_job':SimpleNamespace(add_arg=args.append)}
+    monkeypatch.chdir(tmp_path)
+    if osg:
+        (tmp_path / "cal_envelopes").mkdir()
+        value += " --use_local_cal_files"
+    opts = SimpleNamespace(calibration_reweighting_initial_extra_args=value,
+                           calibration_reweighting_osg=osg, use_osg=osg)
+    environment={'opts': opts, 'os': os, 'shlex': shlex,
+                 'dag_utils': SimpleNamespace(quote_arguments=namespace['quote_arguments']),
+                 'calibration_job': SimpleNamespace(add_arg=args.append)}
     exec(compile(ast.Module(body=nodes,type_ignores=[]),'calibration-emission','exec'),environment)
     assert args==["--extra-waveform-kwargs '{''fd_alignment_postevent_time'': None, ''fd_centering_factor'': 0.75}' --fref 20 --internal-waveform-fd-L-frame"]
 

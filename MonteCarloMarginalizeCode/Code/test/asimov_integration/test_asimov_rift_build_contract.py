@@ -45,7 +45,7 @@ def _require_htcondor():
     try:
         __import__("htcondor")
     except ModuleNotFoundError:
-        pytest.skip("htcondor Python bindings are required to import the Asimov pipeline stack")
+        pytest.importorskip("htcondor2")
 
 
 class _Logger:
@@ -178,7 +178,7 @@ def test_rift_build_dag_uses_frozen_inputs(monkeypatch, tmp_path):
                 return real_popen(command, *args, **kwargs)
             return super().__new__(cls)
 
-        def __init__(self, command, stdout=None, stderr=None):
+        def __init__(self, command, stdout=None, stderr=None, env=None):
             self.command = command
             calls.append(command)
 

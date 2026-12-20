@@ -125,3 +125,37 @@ copied, not evolved between frequencies. When a nonzero eccentricity posterior
 supplies a reference frequency, including native Bilby waveform metadata, a
 mismatch with ``waveform.reference frequency`` is rejected. Conversion errors
 stop the build instead of proceeding without a valid bootstrap grid.
+
+### Automatic OSG calibration
+
+For batched calibration with the Asimov template and one truncated frame per
+detector, use these settings in the RIFT defaults and analysis:
+
+```yaml
+scheduler:
+  osg: true
+  stage calibration: true
+  pipeline:
+    calibration-reweighting-osg: true
+sampler:
+  likelihood:
+    calibration:
+      sample: true
+```
+
+Select one named Bilby dependency in `needs` or supply
+`sampler.likelihood.calibration.bilby ini file`. Use a flat Bilby INI with
+a single-line `spline-calibration-envelope-dict` and absolute envelope paths.
+The optional single-line `data-dict` can be `None`. The builder reserves a private INI in the new run,
+copies envelopes as `cal_envelopes/IFO.txt`, and binds data to the staged
+`local.cache`. The upstream INI is read-only. The submit host must provide
+`bilby_pipe_generation`. The CPU image must provide `calibration_reweighting.py`,
+Bilby and bilby_pipe compatible with the submit host's pickle.
+
+With `status: ready`, the usual monitor invokes RIFT's build and submit methods.
+RIFT checks frame, envelope, XML PSD and calibration transfer settings before
+submission and checks again on retries. A failed check prevents submission.
+The scheduler's `environment variables` apply to both child processes without
+changing the monitor environment. Set DAGMan and worker environment forwarding
+explicitly where required by the pool. A standalone `condor_submit_dag` bypasses
+these checks.
