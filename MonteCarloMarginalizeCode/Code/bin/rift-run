@@ -1,0 +1,506 @@
+#!/usr/bin/env python
+"""rift-run: drive one ledger run (RIFT/ledger/DESIGN_ledger_run.md).
+
+    rift-run --run-dir DIR --ile-args-file args_ile.txt --prior-args-file args_cip_list.txt \\
+             --grid-template proposed-grid.dat [--budget SECONDS] [--engines G]
+             [--transport spool --fleet N]
+    rift-run status|verify|replay-check --run-dir DIR
+    rift-run replay --run-dir DIR [--replay-keys N]
+    rift-run --transport ospool --run-dir DIR ... --fleet N [--station-for SECONDS]
+    rift-run ospool-submit --run-dir DIR --fleet N --image IMAGE [--event-bundle URL] [--ship-code]
+    rift-run ospool-pilot --run-dir WORK [--event-dir DIR] [--engines G] [--budget SECONDS]
+    rift-run final --run-dir DIR --final-dir FINAL --target-n-eff N [--resident-extrinsic-draws K]
+
+`final` starts, or resumes, a final stage of the certified run DIR in FINAL: a copy of DIR
+whose frozen round is extended, with extrinsic draws, until n_eff reaches N; then FINAL holds
+its own certificate, tables and extrinsic_posterior_samples.dat.  Without that last table the
+stage fails (exit 4) and is not certified.  --set takes only the settings of how the round grows
+(RIFT.ledger.controller.FINAL_SETTINGS).  DIR is not changed.
+
+The first form creates DIR on first use and resumes it afterwards.  It reads the prior
+box from the last line of the posterior arguments, runs learning versions from the prior
+until the proposal freezes, then one frozen round until the stop rule holds, and writes
+DIR/certificate.json and DIR/posterior_samples.dat (and, with --resident-extrinsic-draws,
+DIR/extrinsic_posterior_samples.dat).
+
+With `--transport spool` the same command is a pilot: start one per scheduler job, all on
+one DIR that the jobs' hosts share, and they divide the run among themselves
+(RIFT/ledger/spool.py).  A pilot exits with the run's status when the run is over.
+
+With `--transport ospool` the command runs on the OSPool access point beside DIR, as the
+run's station, for --station-for seconds; start it again (cron) until it exits 0 or 4.
+`ospool-submit` writes DIR/ospool/pilot.sub for a cluster of --fleet pilots, and
+`ospool-pilot` is what each of those jobs runs, with WORK its sandbox
+(RIFT/ledger/ospool.py).
+
+Exit status: 0 certified; 3 time budget spent (start again to resume); 4 stopped without
+a certificate; 5 an engine left the NoLoop likelihood path; 6 the engine is not working
+(in three launches in a row no engine finished its lease or gave evidence against one
+point).  `verify`, `replay` and `replay-check` exit 1 when what they recompute differs;
+`verify` also when a finished run has no certificate.  `verify` exits 2 when nothing differs
+and another CPU model than this host's made a fit or wrote the certificate: it does not
+refit that fit, and it does not compare that certificate's floating-point numbers.
+"""
+import argparse
+import json
+import os
+import shlex
+import shutil
+import sys
+
+
+def parse():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", nargs="?", default="run",
+                    choices=["run", "status", "verify", "replay", "replay-check", "final", "ospool-submit", "ospool-pilot"])
+    ap.add_argument("--run-dir", required=True, help="directory holding the whole state of the run")
+    ap.add_argument("--transport", default="inproc", choices=["inproc", "spool", "ospool"],
+                    help="inproc: this process is the whole run.  spool: this process is one pilot of several that "
+                         "share --run-dir on a filesystem their hosts share.  ospool: this process is the station of "
+                         "a run whose pilots are OSPool jobs (see ospool-submit)")
+    ap.add_argument("--fleet", type=int, default=1, help="spool: engine slots expected over all pilots; a version's "
+                    "rows are cut into at least this many leases")
+    ap.add_argument("--stale-after", type=float, help="spool, ospool: seconds for which a pilot's card must stand still "
+                    "before another pilot (the station) closes its lease as stopped (default 180; ospool 600)")
+    ap.add_argument("--min-lease-rows", type=int, default=32, help="spool: no lease is cut smaller than this")
+    ap.add_argument("--poll", type=float, default=2.0, help="spool, ospool: seconds between looks at the spool while idle")
+    og = ap.add_argument_group("ospool (RIFT/ledger/ospool.py)")
+    og.add_argument("--station-for", type=float, default=3300.0, help="ospool: seconds the station runs before it "
+                    "exits with status 3; keep it above twice --stale-after")
+    og.add_argument("--image", help="ospool-submit: container image of the pilots (a CVMFS path, or osdf://)")
+    og.add_argument("--event-bundle", help="ospool-submit: the event bundle (local path or osdf:// URL); default: "
+                    "build DIR/ospool/event-<sha16>.tar.gz from the ILE arguments of engine.json")
+    og.add_argument("--ship-code", action="store_true", help="ospool-submit: send this host's RIFT package with each "
+                    "pilot, ahead of the image's on PYTHONPATH")
+    og.add_argument("--pilot-budget", type=float, default=8 * 3600.0, help="ospool-submit: seconds each pilot runs "
+                    "before it stops its engines and exits 3 (default 8 h)")
+    og.add_argument("--request-memory", default="16GB", help="ospool-submit")
+    og.add_argument("--request-disk", default="8GB", help="ospool-submit")
+    og.add_argument("--request-cpus", type=int, default=4, help="ospool-submit")
+    og.add_argument("--require-gpus", default="(GlobalMemoryMb >= 15000) && (Capability >= 7.0)",
+                    help="ospool-submit: condor require_gpus expression")
+    og.add_argument("--project", help="ospool-submit: +ProjectName")
+    og.add_argument("--accounting-group", help="ospool-submit: HTCondor accounting_group")
+    og.add_argument("--accounting-group-user", help="ospool-submit: HTCondor accounting_group_user")
+    og.add_argument("--pools", help="ospool-submit: +POOLS attribute (e.g. IGWN)")
+    og.add_argument("--flock-local", choices=["true", "false"], help="ospool-submit: MY.flock_local")
+    og.add_argument("--avoid-host", action="append", default=[], help="ospool-submit: TARGET.Machine != host (repeatable)")
+    og.add_argument("--pilot-python", default="python3", help="ospool-submit: the pilots' interpreter, for example "
+                    "the IGWN conda environment on CVMFS, which has cupy, lalsuite and htchirp (default python3)")
+    og.add_argument("--pilot-no-gpu", action="store_true", help="ospool-submit, testing: CPU pilots (fake backend)")
+    og.add_argument("--log-dir", help="ospool-submit: directory of the pilots' user log and stdout (under HOME on "
+                    "ap41); default DIR/ospool/logs")
+    og.add_argument("--event-dir", help="ospool-pilot: working directory of the engines, where the event bundle is "
+                    "unpacked; the ILE arguments' relative paths resolve there")
+    og.add_argument("--link-dir", help="ospool-pilot, testing: reach the AP's run directory as this local directory "
+                    "instead of through chirp")
+    og.add_argument("--link-faults", help="ospool-pilot, testing, with --link-dir: seed=S,put=P,fetch=Q makes that "
+                    "fraction of puts fail after half their bytes, and of fetches fail")
+    og.add_argument("--uplink-every", type=float, default=20.0, help="ospool-pilot: seconds between packets of rows")
+    ap.add_argument("--ile-args-file", help="ILE argument line (pseudo_pipe args_ile.txt); read at the first start")
+    ap.add_argument("--prior-args-file", help="posterior argument schedule (args_cip_list.txt); its last line gives the prior")
+    ap.add_argument("--grid-template", help="a hyperpipeline grid of this run (proposed-grid.dat); its header is reused")
+    ap.add_argument("--mc-range", help="[low,high]; with --eta-range and --chi-max, replaces --prior-args-file")
+    ap.add_argument("--eta-range")
+    ap.add_argument("--chi-max", type=float)
+    ap.add_argument("--lambda1-range", help="optional [low,high] tidal deformability range for component 1")
+    ap.add_argument("--lambda2-range", help="optional [low,high] tidal deformability range for component 2")
+    ap.add_argument("--ile-exe", default="integrate_likelihood_extrinsic_batchmode")
+    ap.add_argument("--ile-n-chunk", type=int, help="replace --n-chunk in the ILE arguments")
+    ap.add_argument("--engine-command", help="shell template replacing the ILE engine: any program that reads a lease "
+                    "{lease} with keys {keys} and appends rows to {shard}; also {n} {log} {base}")
+    ap.add_argument("--engines", type=int, default=1, help="engine processes run side by side")
+    ap.add_argument("--engine-gpus", help="comma list; engine k gets CUDA_VISIBLE_DEVICES of entry k")
+    ap.add_argument("--budget", type=float, default=float("inf"), help="seconds; engines are stopped when it ends")
+    ap.add_argument("--engine-idle", type=float, default=3600.0, help="seconds; an engine whose rows, in-flight file and "
+                    "log all stand still for this long is killed as hung, and judged as an engine that died (0: never)")
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="configuration value at the first start (see RIFT.ledger.controller.DEFAULTS)")
+    ap.add_argument("--chaos", default="", help="testing: engine=N kills N engines on purpose, after lo=SEC to hi=SEC (seed=S) or at rows=K lines")
+    ap.add_argument("--accept-engine-change", action="store_true",
+                    help="engine.json was edited since the last start and gives the same likelihood (a moved run); "
+                         "the certificate lists both versions")
+    ap.add_argument("--resident-backend", default="none",
+                    choices=["none", "fake", "cupy-noloop-2dsky"],
+                    help="opt-in persistent resident engine backend (default: none; CuPy-only on rift_O4c)")
+    ap.add_argument("--resident-sky-proposal", default="network-2d", choices=["network-2d", "none"],
+                    help="sky proposal mode for resident backends (default: network-2d)")
+    ap.add_argument("--resident-cancel-grace", type=float, default=5.0,
+                    help="seconds to wait for a resident worker to yield cleanly on cancel before SIGKILL")
+    ap.add_argument("--resident-dist-grid", choices=["loguniform", "uniform"],
+                    help="JAX backends, first start: distance quadrature (default loguniform; uniform is the "
+                         "prototype's grid).  Recorded in engine.json, so part of the engine identity")
+    ap.add_argument("--resident-dist-rho-max", type=float,
+                    help="JAX backends, first start: largest matched SNR the loguniform distance grid resolves "
+                         "(default 100); a louder event fails closed until this is raised")
+    ap.add_argument("--resident-dist-grid-tol", type=float,
+                    help="JAX backends, first start: loguniform grid tolerance, ~nats per sample (default 0.01)")
+    ap.add_argument("--resident-dist-n-grid", type=int,
+                    help="JAX backends, first start: node count of the uniform distance grid (default 256)")
+    # Pilot of the 2D sky proposal (GPU backends).  Recorded in engine.json at the first start,
+    # defaults included; a later start that asks for other values fails.
+    ap.add_argument("--resident-pilot-draws", type=int,
+                    help="GPU backends, first start: sky draws per pilot point and stage (default 262144: on "
+                         "GW150914 pilots of 16384 / 65536 / 262144 draws gave rows at 65536 draws with "
+                         "empirical sigma 0.57-0.59 / 0.28-0.41 / 0.18)")
+    ap.add_argument("--resident-pilot-points", type=int,
+                    help="GPU backends, first start: intrinsic points of the first lease the pilot uses (default 8)")
+    ap.add_argument("--resident-pilot-stages", type=int, choices=[1, 2],
+                    help="GPU backends, first start: 1 fits the sky proposal to prior draws; 2 refits it to "
+                         "draws from the stage-1 fit weighted by likelihood times p/q (default 2)")
+    ap.add_argument("--resident-pilot-resample", type=int,
+                    help="GPU backends, first start: weighted resample size the mixture is fitted to (default 25000)")
+    ap.add_argument("--resident-sky-components", type=int,
+                    help="GPU backends, first start: components of the 2D sky mixture (default 8)")
+    ap.add_argument("--resident-cupy-tile", type=int,
+                    help="CuPy backend, first start: draws per GPU tile; the draws are made tile by tile, so it "
+                         "changes the rows (default 4096)")
+    ap.add_argument("--resident-sky-refit", choices=["once", "version"],
+                    help="CuPy backend, first start: fit the sky proposal once, on the first lease's pilot, or once "
+                         "per version, on the pilot of that version's first lease (default once)")
+    ap.add_argument("--resident-target-sigma", type=float,
+                    help="CuPy backend, first start: stop each row at the end of the first tile where its ln L "
+                         "sigma is at or below this and its n_eff at least 10; --n-max-samples stays the cap "
+                         "(default: none, every row draws --n-max-samples)")
+    ap.add_argument("--resident-target-min-draws", type=int,
+                    help="CuPy backend, first start, with --resident-target-sigma: draws a row makes before it may "
+                         "stop; fewer risks rows that have not yet found a narrow peak (default 65536)")
+    ap.add_argument("--resident-target-depth", type=float,
+                    help="CuPy backend, first start, with --resident-target-sigma: a row whose ln L reads more "
+                         "than this many nats below the largest ln L of earlier versions stops at the draw floor "
+                         "(default 20)")
+    ap.add_argument("--resident-target-unreferenced", choices=["floor", "target"],
+                    help="CuPy backend, first start, with the depth rule: rows with no earlier version to compare "
+                         "with (the first version) stop at the draw floor, or keep the plain target (default floor)")
+    ap.add_argument("--resident-extrinsic-draws", type=int,
+                    help="CuPy backend, first start: keep this many extrinsic draws (sky, orientation, time, "
+                         "distance) from each frozen-round row's own importance weights, in ledger/extr-*.jsonl "
+                         "beside the shards, and write DIR/extrinsic_posterior_samples.dat with the certificate. "
+                         "It changes no row (default: none)")
+    ap.add_argument("--resident-time-quadrature", choices=["simpson", "bandlimited"],
+                    help="CuPy backend, first start: the rule for each draw's time integral.  Simpson on the "
+                         "1/srate grid under-resolves a peak narrower than the spacing, which biases which "
+                         "extrinsic draws are kept toward on-grid arrival times; bandlimited and peak-local refine "
+                         "the grid to the peak.  It changes the rows (default: the likelihood's, simpson)")
+    ap.add_argument("--replay-keys", type=int, default=64)
+    ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
+    ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")
+    return ap.parse_args()
+
+
+# engine.json key -> option of each resident engine setting given on the command line.
+_SETTING_OPTION = {
+    "dist_grid": "--resident-dist-grid", "dist_rho_max": "--resident-dist-rho-max",
+    "dist_grid_tol": "--resident-dist-grid-tol", "dist_n_grid": "--resident-dist-n-grid",
+    "pilot_draws": "--resident-pilot-draws", "pilot_points": "--resident-pilot-points",
+    "pilot_stages": "--resident-pilot-stages", "pilot_resample": "--resident-pilot-resample",
+    "sky_components": "--resident-sky-components", "cupy_tile": "--resident-cupy-tile",
+    "sky_refit": "--resident-sky-refit", "target_sigma": "--resident-target-sigma",
+    "target_min_draws": "--resident-target-min-draws", "target_depth": "--resident-target-depth",
+    "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
+    "time_quadrature": "--resident-time-quadrature",
+}
+
+
+def resident_setting_opts(opts):
+    """The resident engine settings given on the command line, by engine.json key."""
+    out = {}
+    for key, flag in _SETTING_OPTION.items():
+        val = getattr(opts, flag[2:].replace("-", "_"))
+        if val is not None:
+            out[key] = val
+    return out
+
+
+def check_resident_settings(opts, engine):
+    """Settings given again at a later start must equal the run's; the new options are refused
+    without a resident backend (the --resident-dist-* ones keep their old meaning there: none)."""
+    given = resident_setting_opts(opts)
+    if engine.get("mode") != "resident":
+        new = sorted(_SETTING_OPTION[k] for k in given if not k.startswith("dist_"))
+        if new:
+            raise SystemExit("rift-run: %s need --resident-backend cupy-noloop-2dsky" % new)
+        return
+    differ = sorted(_SETTING_OPTION[k] for k, v in given.items() if engine.get(k) != v)
+    if differ:
+        raise SystemExit("rift-run: %s differ from %s; a run's engine settings are fixed at its first start"
+                         % (differ, os.path.join(opts.run_dir, "engine.json")))
+
+
+def first_start(opts, fence=None):
+    from RIFT.ledger import controller, rundir
+    from RIFT.ledger.space import Box
+    if opts.resident_backend == "none":
+        check_resident_settings(opts, {})               # before the run directory is made
+    engine = dict(cwd=os.getcwd())
+    overrides = dict(kv.split("=", 1) for kv in opts.set)
+    if opts.prior_args_file:
+        box = rundir.box_from_cip_tokens(rundir.read_args_line(opts.prior_args_file))
+    elif opts.mc_range and opts.eta_range and opts.chi_max:
+        l1 = rundir._pair(opts.lambda1_range) if opts.lambda1_range else None
+        l2 = rundir._pair(opts.lambda2_range) if opts.lambda2_range else None
+        box = Box(rundir._pair(opts.mc_range), rundir._pair(opts.eta_range), opts.chi_max,
+                  lambda1_range=l1, lambda2_range=l2)
+    else:
+        raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
+    header = rundir.grid_header(opts.grid_template, box=box)
+    if opts.resident_backend != "none":
+        if opts.engine_command:
+            raise SystemExit("rift-run: cannot combine --engine-command with --resident-backend")
+        if opts.resident_backend != "fake" and not opts.ile_args_file:
+            raise SystemExit("rift-run: give --ile-args-file for --resident-backend %s" % opts.resident_backend)
+        tokens = []
+        if opts.ile_args_file:
+            tokens = rundir.read_args_line(opts.ile_args_file)
+            exe = shutil.which(opts.ile_exe) or opts.ile_exe
+            overrides.setdefault("lnl_offset", rundir.check_ile_tokens(tokens, exe))
+            if opts.ile_n_chunk:
+                tokens = rundir.replace_option(tokens, "--n-chunk", opts.ile_n_chunk)
+        run_abs = os.path.abspath(opts.run_dir)
+        engine["mode"] = "resident"
+        engine["backend"] = opts.resident_backend
+        engine["sky_proposal"] = opts.resident_sky_proposal
+        engine["protocol_version"] = 1
+        engine["ile_args"] = tokens
+        given = resident_setting_opts(opts)
+        if opts.resident_backend == "fake":
+            if given:
+                raise SystemExit("rift-run: %s apply to the GPU backends only" % sorted(_SETTING_OPTION[k] for k in given))
+        else:
+            # Every setting that changes the sky proposal or a row goes into engine.json,
+            # defaults included, so a change of them (or of the code's defaults) changes the
+            # engine identity; the worker reads them from there, not from its environment.
+            from RIFT.ledger.backends import engine_settings
+            from RIFT.ledger.backends._cpu_precompute import unapplied_ile_options
+            try:
+                engine.update(engine_settings(opts.resident_backend, given))
+            except ValueError as exc:
+                raise SystemExit("rift-run: %s" % exc)
+            unapplied = unapplied_ile_options(tokens)
+            if unapplied:                               # before the run directory is made
+                raise SystemExit("rift-run: --resident-backend %s does not apply the ILE options %s; remove "
+                                 "them from the ILE line, or run without --resident-backend" % (
+                                     opts.resident_backend, ", ".join(unapplied)))
+        engine["resident_command"] = " ".join([
+            shlex.quote(sys.executable), "-u", "-m", "RIFT.ledger.resident",
+            "--run-dir", shlex.quote(run_abs),
+            "--backend", shlex.quote(opts.resident_backend),
+            "--sky-proposal", shlex.quote(opts.resident_sky_proposal),
+            "--ipc-r", "{ipc_r}", "--ipc-w", "{ipc_w}",
+        ])
+        engine["command"] = " ".join([
+            shlex.quote(sys.executable), "-u", "-m", "RIFT.ledger.resident",
+            "--oneshot",
+            "--run-dir", shlex.quote(run_abs),
+            "--backend", shlex.quote(opts.resident_backend),
+            "--sky-proposal", shlex.quote(opts.resident_sky_proposal),
+            "--lease", "{lease}", "--keys", "{keys}", "--shard", "{shard}",
+            "--log", "{log}", "--n", "{n}",
+        ])
+    elif opts.engine_command:
+        engine["command"] = opts.engine_command
+    else:
+        if box.has_tides:
+            raise SystemExit("rift-run: tidal priors require a resident backend (--resident-backend cupy-noloop-2dsky or fake)")
+        if not (opts.ile_args_file and opts.grid_template):
+            raise SystemExit("rift-run: give --ile-args-file and --grid-template, or --engine-command")
+        tokens = rundir.read_args_line(opts.ile_args_file)
+        exe = shutil.which(opts.ile_exe) or opts.ile_exe
+        overrides.setdefault("lnl_offset", rundir.check_ile_tokens(tokens, exe))
+        if opts.ile_n_chunk:
+            tokens = rundir.replace_option(tokens, "--n-chunk", opts.ile_n_chunk)
+        tmp = os.path.join(os.path.abspath(opts.run_dir), "ile_out")
+        engine["command"] = " ".join(
+            [shlex.quote(sys.executable), "-u", "-m", "RIFT.ledger.engine", "--lease-keys", "{keys}", "--shard", "{shard}",
+             "--", shlex.quote(exe)] + [shlex.quote(t) for t in tokens]
+            + ["--sim-grid", "{lease}", "--n-events-to-analyze", "{n}", "--event=0",
+               "--output-file=" + shlex.quote(tmp) + "/{base}"])
+        engine["ile_args"] = tokens
+        engine["cleanup"] = os.path.join(tmp, "{base}_*")     # ILE's own per-point files; the shard is the record
+        os.makedirs(tmp, exist_ok=True)
+    # engine.json first: config.json is what marks the directory as a started run
+    os.makedirs(opts.run_dir, exist_ok=True)
+    controller.write_atomic(os.path.join(opts.run_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True), fence)
+    controller.init(opts.run_dir, box, header, fence=fence, **overrides)
+
+
+def load_engine(run_dir):
+    path = os.path.join(run_dir, "engine.json")
+    if not os.path.exists(path):
+        raise SystemExit("rift-run: %s is missing; the run directory is incomplete" % path)
+    engine = json.load(open(path))
+    if not os.path.isdir(engine["cwd"]):
+        raise SystemExit("rift-run: the engine's working directory %s is gone.  A run records absolute "
+                         "paths and cannot be moved; edit %s if it was." % (engine["cwd"], path))
+    return engine
+
+
+def _resident_run_kwargs(opts, engine):
+    if opts.resident_backend != "none" and (
+        engine.get("mode") != "resident" or engine.get("backend") != opts.resident_backend
+    ):
+        raise SystemExit("rift-run: --resident-backend %s does not match %s" % (
+            opts.resident_backend, os.path.join(opts.run_dir, "engine.json")))
+    if engine.get("resident_command"):
+        return dict(resident_command=engine["resident_command"],
+                    resident_cancel_grace=opts.resident_cancel_grace)
+    return {}
+
+
+FINAL_EXTRINSIC_DRAWS_DEFAULT = 8
+
+
+def start_final(opts):
+    """`rift-run final`: make the final stage at its first call; then run it as `run` would."""
+    from RIFT.ledger import controller
+    if not opts.final_dir:
+        raise SystemExit("rift-run final: give --final-dir")
+    if not os.path.exists(os.path.join(opts.final_dir, "config.json")):
+        if not opts.target_n_eff:
+            raise SystemExit("rift-run final: give --target-n-eff at the first call")
+        engine = load_engine(opts.run_dir)
+        update = {}
+        if engine.get("mode") == "resident" and str(engine.get("backend", "")).startswith("cupy"):
+            k = opts.resident_extrinsic_draws or engine.get("extrinsic_draws") or FINAL_EXTRINSIC_DRAWS_DEFAULT
+            if engine.get("extrinsic_draws") not in (None, k):
+                raise SystemExit("rift-run final: the run keeps %s extrinsic draws per row; --resident-extrinsic-draws "
+                                 "%s would mix two counts" % (engine["extrinsic_draws"], k))
+            update["extrinsic_draws"] = int(k)
+        elif opts.resident_extrinsic_draws:
+            raise SystemExit("rift-run final: --resident-extrinsic-draws applies to the CuPy resident backend only")
+        elif engine.get("mode") == "resident" or engine.get("ile_args"):
+            raise SystemExit("rift-run final: the engine of %s keeps no extrinsic draws, so a final stage could not "
+                             "write its extrinsic posterior; it needs a run of --resident-backend cupy-noloop-2dsky"
+                             % opts.run_dir)
+        overrides = dict(kv.split("=", 1) for kv in opts.set)
+        controller.make_final(opts.run_dir, opts.final_dir, opts.target_n_eff, overrides, update)
+    elif opts.target_n_eff or opts.set:
+        raise SystemExit("rift-run final: %s has started; its settings are fixed" % opts.final_dir)
+    opts.run_dir, opts.command, opts.set = opts.final_dir, "run", []
+
+
+def start_shared(opts):
+    """Create the run directory, or check this call against it, when several processes may start at
+    once.  Returns (engine.json, the resident arguments of the pilot loop)."""
+    from RIFT.ledger import controller, spool
+    while True:
+        with spool.start_lock(os.path.abspath(opts.run_dir)) as lock:       # N pilots start at once; one creates the run
+            try:
+                if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
+                    first_start(opts, lock.fence)
+                engine = load_engine(opts.run_dir)
+                check_resident_settings(opts, engine)
+                extra = _resident_run_kwargs(opts, engine)
+                controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
+                return engine, extra
+            except spool.LockLost:
+                pass                          # this one stood still and another created the run: look again
+
+
+def main():
+    opts = parse()
+    from RIFT.ledger import controller, inproc
+    if opts.command == "ospool-pilot":
+        from RIFT.ledger import ospool
+        gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
+        work = os.path.abspath(opts.run_dir)
+        os.makedirs(work, exist_ok=True)
+        link = ospool.DirLink(os.path.abspath(opts.link_dir), opts.link_faults) if opts.link_dir else ospool.ChirpLink(work)
+        return ospool.pilot(link, work, engines=opts.engines, gpus=gpus, budget=opts.budget, poll=opts.poll,
+                            uplink_every=opts.uplink_every, engine_idle=opts.engine_idle,
+                            resident_cancel_grace=opts.resident_cancel_grace,
+                            event_dir=os.path.abspath(opts.event_dir) if opts.event_dir else None)
+    if opts.command == "ospool-submit":
+        from RIFT.ledger import ospool
+        load_engine(opts.run_dir)
+        if not opts.image:
+            raise SystemExit("rift-run: ospool-submit needs --image")
+        flock_local = None if opts.flock_local is None else (opts.flock_local == "true")
+        out = ospool.write_submit(os.path.abspath(opts.run_dir), opts.fleet, opts.image, event_bundle=opts.event_bundle,
+                                  ship_code=opts.ship_code, budget=opts.pilot_budget, engines=opts.engines,
+                                  request_memory=opts.request_memory, request_disk=opts.request_disk,
+                                  request_cpus=opts.request_cpus, require_gpus=opts.require_gpus,
+                                  project=opts.project, log_dir=opts.log_dir, poll=opts.poll,
+                                  stale_after=opts.stale_after or 600.0, station_for=opts.station_for,
+                                  python=opts.pilot_python, gpus=not opts.pilot_no_gpu,
+                                  accounting_group=opts.accounting_group,
+                                  accounting_group_user=opts.accounting_group_user,
+                                  pools=opts.pools, flock_local=flock_local,
+                                  avoid_hosts=opts.avoid_host or None)
+        print(json.dumps(out, indent=1))
+        return 0
+    if opts.command == "final":
+        start_final(opts)
+    if opts.command == "run":
+        gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
+        if opts.transport == "ospool":
+            from RIFT.ledger import ospool
+            if opts.chaos:
+                raise SystemExit("rift-run: --chaos is for the inproc transport")
+            if start_shared(opts)[0].get("mode") != "resident":
+                raise SystemExit("rift-run: the ospool transport runs resident engines only (--resident-backend)")
+            return ospool.station(os.path.abspath(opts.run_dir), duration=opts.station_for, poll=opts.poll,
+                                  fleet=opts.fleet, stale_after=opts.stale_after or 600.0,
+                                  min_lease_rows=opts.min_lease_rows)
+        if opts.transport == "spool":
+            from RIFT.ledger import spool
+            if opts.chaos:
+                raise SystemExit("rift-run: --chaos is for the inproc transport; stop a pilot to test the spool")
+            engine, extra = start_shared(opts)
+            return spool.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
+                             gpus=gpus, budget=opts.budget, fleet=opts.fleet, stale_after=opts.stale_after or 180.0,
+                             min_lease_rows=opts.min_lease_rows, poll=opts.poll, cleanup=engine.get("cleanup"),
+                             engine_idle=opts.engine_idle, **extra)
+        if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
+            first_start(opts)
+        engine = load_engine(opts.run_dir)
+        check_resident_settings(opts, engine)
+        extra = _resident_run_kwargs(opts, engine)
+        controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
+        return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
+                          gpus=gpus, budget=opts.budget, chaos=opts.chaos, cleanup=engine.get("cleanup"),
+                          engine_idle=opts.engine_idle, **extra)
+    run = controller.Run(os.path.abspath(opts.run_dir))
+    if opts.command == "status":
+        print(json.dumps(controller.status(run), indent=1))
+    elif opts.command == "verify":
+        out = controller.verify(run)
+        eng_path = os.path.join(run.path, "engine.json")
+        engine = json.load(open(eng_path)) if os.path.exists(eng_path) else {}
+        status = controller.verify_status(out)
+        if engine.get("mode") == "resident" and engine.get("backend", "").startswith(("cupy", "jax")):
+            from RIFT.ledger.backends._sky_proposal import verify_sky_records, verify_target_refs
+            led_rows = run.ledger()[0]
+            out["sky_proposals"] = verify_sky_records(run.path, led_rows, engine)
+            floor = None
+            if engine.get("target_unreferenced") == "floor":
+                from RIFT.ledger.backends._sky_proposal import floor_ntotal
+                floor = (int(engine["target_min_draws"]),
+                         floor_ntotal(engine["target_min_draws"], engine["cupy_tile"]))
+            out["target_refs"] = verify_target_refs(led_rows, floor)
+            status = status if out["sky_proposals"]["ok"] and out["target_refs"]["ok"] else 1
+        print(json.dumps(out, indent=1))
+        return status
+    elif opts.command == "replay":
+        import subprocess
+        lease = controller.replay_lease(run, opts.replay_keys)
+        if os.path.exists(lease["shard"]):
+            os.remove(lease["shard"])
+        engine = load_engine(run.path)
+        cmd = engine["command"].format(lease=shlex.quote(lease["lease"]), keys=shlex.quote(lease["keys"]),
+                                       shard=shlex.quote(lease["shard"]), n=lease["n"],
+                                       log=shlex.quote(run.p("replay", "engine.log")), base="replay")
+        with open(run.p("replay", "engine.log"), "ab") as lf:
+            subprocess.run(cmd, shell=True, stdout=lf, stderr=subprocess.STDOUT, cwd=engine["cwd"])
+        out = controller.replay_check(run)
+        print(json.dumps(out, indent=1))
+        return 0 if out["keys"] == lease["n"] and out["identical"] == out["keys"] else 1
+    elif opts.command == "replay-check":
+        out = controller.replay_check(run)
+        print(json.dumps(out, indent=1))
+        return 0 if out["keys"] and out["identical"] == out["keys"] else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,147 @@
+"""O4c resident ledger tests: tides, OSG container_manifest, add-extrinsic, and BasicIteration."""
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from ledger_common import CODE, run_bounded
+from RIFT import lalsimutils
+from RIFT.ledger import controller, extrinsic, ospool, proposal, rundir, space
+from RIFT.ledger.backends import list_backends
+from RIFT.ledger.backends._cpu_precompute import _make_waveform_params
+from RIFT.ledger.backends._sky_proposal import pilot_items_for_lease, plan_pilot_rows
+
+
+def test_o4c_backends_exclude_jax():
+    assert list_backends() == ["cupy-noloop-2dsky", "fake"]
+
+
+def test_tidal_box_grid_and_lambda_tilde_parity():
+    box = space.Box([1.1, 1.4], [0.20, 0.25], 0.05, lambda1_range=[0.0, 5000.0], lambda2_range=[0.0, 5000.0])
+    assert box.has_tides and box.b_uniforms == 6 and len(box.grid_columns) == 10
+    reloaded = space.Box.from_json(box.to_json())
+    assert reloaded.has_tides and reloaded.lambda1_range == (0.0, 5000.0) and reloaded.lambda2_range == (0.0, 5000.0)
+
+    prop = proposal.PriorProposal(box, seed=42)
+    pl = proposal.draw_plan(prop, box, n_streams=2, lo=0, hi=16)
+    g = pl["grid"][pl["ok"]]
+    assert g.shape[1] == 10
+    a2, b2 = space.from_grid(g)
+    np.testing.assert_allclose(space.to_grid(a2, b2), g, rtol=1e-12, atol=1e-12)
+
+    s = space.summaries(g)
+    ref_lt, ref_dlt = lalsimutils.tidal_lambda_tilde(g[:, 0], g[:, 1], g[:, 8], g[:, 9])
+    np.testing.assert_allclose(s["lambda_tilde"], ref_lt, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(s["delta_lambda_tilde"], ref_dlt, rtol=1e-12, atol=1e-12)
+
+
+def test_pilot_10col_nsbh_bundle_and_refusals(tmp_path):
+    run_dir = tmp_path / "pilot10"
+    box = space.Box([1.1, 1.4], [0.20, 0.25], 0.05, lambda1_range=[0.0, 5000.0], lambda2_range=[0.0, 5000.0])
+    controller.init(str(run_dir), box, learn_per_stream=8, frozen_per_stream=8)
+    r = controller.Run(str(run_dir))
+    os.makedirs(r.p("plans"), exist_ok=True)
+    pl = r.plan(1, proposal.PriorProposal(box, seed=7), 8)
+    want = [tuple(float(x) for x in g) for g in pl["grid"][pl["ok"]][:4]]
+    got = plan_pilot_rows(str(run_dir), 1, 4)
+    assert got == want and all(len(row) == 10 for row in got)
+    items = pilot_items_for_lease(want, len(want), got, 4, lambda i: f"lease-{i}", lambda row: "recomputed", lambda: False)
+    assert [x[1] for x in items] == [f"lease-{i}" for i in range(4)]
+
+    cfg = dict(approx="IMRPhenomPv2_NRTidalv2", ampO=-1, phaseO=7, taper=0,
+               fmin_template=20.0, reference_freq=100.0, event_time=1126259462.4)
+    p10 = _make_waveform_params([1.4, 1.3, 0.0, 0.0, 0.01, 0.0, 0.0, -0.01, 420.5, 610.25], cfg, 1.0 / 4096.0, 1.0 / 32.0)
+    assert p10.lambda1 == pytest.approx(420.5) and p10.lambda2 == pytest.approx(610.25)
+
+    common = [
+        "--mc-range", "[1.15,1.25]", "--eta-range", "[0.20,0.25]", "--chi-max", "0.05",
+        "--use-precessing", "--parameter", "mc", "--parameter", "delta_mc",
+        "--parameter", "chi1", "--parameter", "chi2", "--parameter", "cos_theta1",
+        "--parameter", "cos_theta2", "--parameter", "phi1", "--parameter", "phi2",
+    ]
+    nsbh = rundir.box_from_cip_tokens(common + ["--input-tides", "--parameter", "lambda2", "--lambda-max", "5000"])
+    assert nsbh.has_tides and nsbh.lambda1_range == (0.0, 0.0) and nsbh.lambda2_range == (0.0, 5000.0)
+    assert not rundir.box_from_cip_tokens(common + ["--lambda-max", "5000"]).has_tides
+
+
+def test_ospool_container_manifest_and_deferred_bundle(tmp_path):
+    run_dir = tmp_path / "osg_run"
+    run_dir.mkdir()
+    manifest = tmp_path / "family.yaml"
+    manifest.write_text(
+        "version: 1\ncapability_attr: GPUs_Capability\nfallback: cpu\ncontainers:\n"
+        "- label: cpu\n  image: osdf:///igwn/rift-cpu.sif\n"
+        "- label: legacy\n  image: osdf:///igwn/rift-cuda118.sif\n  cuda_capability_min: 6.1\n  cuda_capability_max: 9\n"
+        "- label: modern\n  image: osdf:///igwn/rift-cuda128.sif\n  cuda_capability_min: 9\n  cuda_capability_max: 12.1\n"
+    )
+    (run_dir / "engine.json").write_text(json.dumps(dict(
+        mode="resident", backend="fake", cwd=str(run_dir), ile_args=["--cache-file", "local.cache"]
+    )))
+    out = ospool.write_submit(
+        str(run_dir), fleet=2, image=str(manifest), defer_bundle_if_missing=True,
+        accounting_group="cit.rift", accounting_group_user="richard.oshaughnessy",
+        pools="IGWN", flock_local=False, online_cbc_iir_gpu=False, container_is_common=False,
+    )
+    sub = open(out["submit"]).read()
+    assert "universe                = container" in sub
+    assert "MY.TransferInput" in sub and "osdf:///igwn/rift-cuda128.sif" in sub
+    assert "+POOLS                  = \"IGWN\"" in sub
+    assert "GlobalMemoryMb >= 15000" in sub and "Capability >= 6.1" in sub
+    (run_dir / "local.cache").write_text("")
+    res = run_bounded(["bash", out["bundle_pre"]], cwd=str(run_dir), env={"PATH": os.environ["PATH"]},
+                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert res.returncode == 0 and os.path.isfile(out["event_bundle"]), res.stdout
+
+
+def test_o4c_pseudo_pipe_ledger_run_with_extrinsic_and_osg(tmp_path):
+    repo = os.path.abspath(os.path.join(CODE, os.pardir, os.pardir))
+    ref_ini = os.path.join(repo, ".travis", "ref_ini", "GW150914.ini")
+    ref_coinc = os.path.join(repo, ".travis", "ref_ini", "coinc.xml")
+    text = open(ref_ini).read()
+    for flag in ("use_osg_file_transfer", "use_osg_cip", "batch-extrinsic", "add-extrinsic-time-resampling",
+                 "internal-use-rescaled-transverse-spin-coordinates", "internal-ile-auto-logarithm-offset"):
+        text = text.replace(flag + "=True", flag + "=False")
+    text = text.replace('internal-ile-request-disk="4M"', 'internal-ile-request-disk="8G"')
+    non_av_ini = tmp_path / "non_av.ini"
+    non_av_ini.write_text(text)
+    av_ini = tmp_path / "av.ini"
+    av_ini.write_text(text.replace('ile-sampler-method="adaptive_cartesian_gpu"', 'ile-sampler-method="AV"'))
+    (tmp_path / "empty.cache").write_text("")
+    manifest = tmp_path / "family.yaml"
+    manifest.write_text(
+        "version: 1\ncapability_attr: GPUs_Capability\nfallback: cpu\ncontainers:\n"
+        "- label: cpu\n  image: osdf:///igwn/rift-cpu.sif\n"
+        "- label: modern\n  image: osdf:///igwn/rift-cuda128.sif\n  cuda_capability_min: 9\n  cuda_capability_max: 12.1\n"
+    )
+    shim = tmp_path / "shim"
+    shim.mkdir(exist_ok=True)
+    if not (shim / "python").exists():
+        (shim / "python").symlink_to(sys.executable)
+    env = dict(os.environ, PYTHONPATH=CODE, RIFT_LOWLATENCY="True", OMP_NUM_THREADS="1",
+               PATH=os.pathsep.join([str(shim), os.path.join(CODE, "bin"), os.path.dirname(sys.executable), os.environ.get("PATH", "")]),
+               GW_SURROGATE="", SINGULARITY_RIFT_IMAGE=str(manifest),
+               LIGO_ACCOUNTING="cit.rift", LIGO_USER_NAME="richard.oshaughnessy")
+    common = [
+        sys.executable, os.path.join(CODE, "bin", "util_RIFT_pseudo_pipe.py"),
+        "--use-coinc", ref_coinc, "--fake-data-cache", str(tmp_path / "empty.cache"),
+        "--skip-reproducibility", "--ledger-run",
+    ]
+    run1 = tmp_path / "o4c_osg_extr"
+    out1 = run_bounded(common + ["--use-ini", str(av_ini), "--use-rundir", str(run1),
+                                 "--ledger-run-pilots", "2"],
+                       cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert out1.returncode == 0, out1.stdout[-3000:]
+    eng = json.load(open(run1 / "ledger" / "engine.json"))
+    assert eng["backend"] == "cupy-noloop-2dsky" and eng["extrinsic_draws"] == 4
+    pilot_sub = open(run1 / "ledger" / "ospool" / "pilot.sub").read()
+    assert "rift-cuda128.sif" in pilot_sub and "MY.TransferInput" in pilot_sub
+    dag = open(run1 / "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag").read()
+    assert "JOB ledger_station" in dag and "ABORT-DAG-ON ledger_station 5 RETURN 5" in dag
+
+    # Refuses non-AV sampler
+    bad = run_bounded(common + ["--use-ini", str(non_av_ini), "--use-rundir", str(tmp_path / "no_av")],
+                      cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert bad.returncode != 0 and "--ledger-run on rift_O4c requires --ile-sampler-method AV" in bad.stdout
