@@ -1123,7 +1123,7 @@ class Rift(Pipeline):
             else:
                 raise PipelineException(
                     f"Unable to find the bootstrapping production for {self.production.name}.",
-                    issue=self.production.event.issue_object,
+                    issue=getattr(self.production.event, "issue_object", None),
                     production=self.production.name,
                 )
 
@@ -1274,17 +1274,16 @@ class Rift(Pipeline):
 
             stdout, stderr = dagman.communicate()
 
-            if "submitted to cluster" in str(stdout):
-                cluster = re.search(
-                    r"submitted to cluster ([\d]+)", str(stdout)
-                ).groups()[0]
+            receipt = re.search(r"submitted to cluster ([0-9]+)\b", str(stdout))
+            if dagman.returncode == 0 and receipt:
+                cluster = receipt.group(1)
                 self.production.status = "running"
                 self.production.job_id = int(cluster)
                 return cluster, PipelineLogger(stdout)
             else:
                 raise PipelineException(
                     f"The DAG file could not be submitted.\n\n{stdout}\n\n{stderr}",
-                    issue=self.production.event.issue_object,
+                    issue=getattr(self.production.event, "issue_object", None),
                     production=self.production.name,
                 )
 
@@ -1363,7 +1362,7 @@ class Rift(Pipeline):
         else:
             raise PipelineException(
                 "This job was resurrected too many times.",
-                issue=self.production.event.issue_object,
+                issue=getattr(self.production.event, "issue_object", None),
                 production=self.production.name,
             )
 

@@ -70,6 +70,7 @@ def test_exact_flat_bilby_dependency(staged, tmp_path):
 def test_real_submit_path_and_retry(staged, tmp_path, monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "12")
     popen = Mock()
+    popen.return_value.returncode = 0
     popen.return_value.communicate.return_value = (b"submitted to cluster 123", None)
     monkeypatch.setattr(rift.subprocess, "Popen", popen)
     staged._check_staged_calibration(bind=True)
@@ -123,3 +124,19 @@ def test_single_job_outputs(staged, tmp_path, dump):
     job.write_text(job.read_text().replace("weight_files", outputs))
     staged._check_staged_calibration(bind=True)
     staged._check_staged_calibration()
+
+
+@pytest.mark.parametrize("status, message", [
+    (1, b"submit rejected by DAGMan"),
+    (1, b"not submitted to cluster 123"),
+    (0, b"submitted to cluster unknown"),
+])
+def test_dagman_rejection_without_issue_tracker(staged, monkeypatch, status, message):
+    staged._check_staged_calibration(bind=True)
+    popen = Mock()
+    popen.return_value.communicate.return_value = (message, None)
+    popen.return_value.returncode = status
+    monkeypatch.setattr(rift.subprocess, "Popen", popen)
+    with pytest.raises(rift.PipelineException, match=message.decode()):
+        staged.submit_dag()
+    assert getattr(staged.production, "job_id", None) is None
