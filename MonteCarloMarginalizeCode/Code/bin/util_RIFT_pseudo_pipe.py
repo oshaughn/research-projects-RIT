@@ -575,7 +575,8 @@ if opts.ledger_run:
             use_osg=bool(opts.use_osg), pilots=int(opts.ledger_run_pilots))
     except SystemExit as _exc:
         parser.error(str(_exc))
-    if opts.ile_no_gpu and (opts.use_osg or opts.add_extrinsic or "cupy-noloop-2dsky" in _ledger_ex):
+    _ledger_rb = dict(_ledger_rundir_check._options(_ledger_ex)).get("--resident-backend", [])
+    if opts.ile_no_gpu and (opts.use_osg or opts.add_extrinsic or any(v.startswith("cupy") for v in _ledger_rb)):
         parser.error("--ledger-run with --use-osg, --add-extrinsic, or cupy-noloop-2dsky requires GPUs (cannot combine with --ile-no-gpu)")
 
 if opts.ile_copies <=0:

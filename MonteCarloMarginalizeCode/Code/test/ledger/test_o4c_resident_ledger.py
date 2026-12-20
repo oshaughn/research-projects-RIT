@@ -146,10 +146,17 @@ def test_o4c_pseudo_pipe_ledger_run_with_extrinsic_and_osg(tmp_path):
                       cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     assert bad.returncode != 0 and "--ledger-run on rift_O4c requires --ile-sampler-method AV" in bad.stdout
 
-    # Refuses --ile-no-gpu with --use-osg / --add-extrinsic
+    # Refuses --ile-no-gpu with --use-osg / --add-extrinsic and with --resident-backend=cupy-noloop-2dsky
     bad_nogpu = run_bounded(common + ["--use-ini", str(av_ini), "--use-rundir", str(tmp_path / "no_gpu"), "--ile-no-gpu"],
                             cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     assert bad_nogpu.returncode != 0 and "requires GPUs" in bad_nogpu.stdout
+    local_av_ini = tmp_path / "local_av.ini"
+    local_av_ini.write_text(av_ini.read_text().replace("use_osg=True", "use_osg=False").replace("add-extrinsic=True", "add-extrinsic=False"))
+    bad_nogpu_eq = run_bounded(
+        common + ["--use-ini", str(local_av_ini), "--use-rundir", str(tmp_path / "no_gpu_eq"),
+                  "--ile-no-gpu", "--ledger-run-args=--resident-backend=cupy-noloop-2dsky"],
+        cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert bad_nogpu_eq.returncode != 0 and "requires GPUs" in bad_nogpu_eq.stdout
 
 
 def test_o4c_time_interp_seeding_and_cupy_guards():
