@@ -403,6 +403,7 @@ def check_existing_config(opts):
             mismatches.append("lambda1_range")
         if opts.lambda2_range and list(rundir._pair(opts.lambda2_range)) != stored_box.get("lambda2_range"):
             mismatches.append("lambda2_range")
+    parsed_sets = {}
     for kv in opts.set:
         if "=" not in kv:
             raise SystemExit("rift-run: --set expects KEY=VALUE, got %r" % (kv,))
@@ -410,9 +411,10 @@ def check_existing_config(opts):
         if k not in controller.DEFAULTS:
             raise SystemExit("rift-run: unknown configuration key %r" % (k,))
         try:
-            coerced = controller._coerce_cfg(controller.DEFAULTS[k], v)
+            parsed_sets[k] = controller._coerce_cfg(controller.DEFAULTS[k], v)
         except ValueError as exc:
             raise SystemExit("rift-run: --set %s: %s" % (kv, exc))
+    for k, coerced in parsed_sets.items():
         if stored.get(k, controller.DEFAULTS[k]) != coerced:
             mismatches.append(k)
     if mismatches:

@@ -248,7 +248,8 @@ def test_o4c_extrinsic_required_blocks_missing_or_corrupt_sidecars(tmp_path):
     assert json.load(open(fail_dir / "HEAD.json"))["state"] == "FAILED"
     assert json.load(open(fail_dir / "certificate.json"))["certified"] is False
 
-    # Restart via inproc or spool must refuse mismatched prior or --set overrides
+    # Restart via inproc or spool must refuse mismatched prior or --set overrides,
+    # and match first_start's last-value-wins semantics for repeated --set keys.
     for tr in ("inproc", "spool"):
         bad_mc = run_bounded([
             sys.executable, os.path.join(CODE, "bin", "rift-run"), "--transport", tr,
@@ -260,6 +261,11 @@ def test_o4c_extrinsic_required_blocks_missing_or_corrupt_sidecars(tmp_path):
             "--run-dir", str(run_dir), "--set", "extrinsic_required=true",
         ], cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert bad_extr.returncode != 0 and "extrinsic_required" in bad_extr.stdout
+    ok_dup = run_bounded([
+        sys.executable, os.path.join(CODE, "bin", "rift-run"), "--transport", "inproc",
+        "--run-dir", str(run_dir), "--set", "learn_per_stream=10", "--set", "learn_per_stream=40",
+    ], cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert ok_dup.returncode == 0, ok_dup.stdout[-2000:]
 
     # resolve_ledger_run_args propagates --set extrinsic_required=true and refuses false even with duplicate --set
     _, extr_toks = rundir.resolve_ledger_run_args("", add_extrinsic=True, use_osg=False, pilots=1)
@@ -267,3 +273,39 @@ def test_o4c_extrinsic_required_blocks_missing_or_corrupt_sidecars(tmp_path):
     with pytest.raises(SystemExit, match="extrinsic_required=false"):
         rundir.resolve_ledger_run_args("--set extrinsic_required=false --set learn_per_stream=40",
                                        add_extrinsic=True, use_osg=False, pilots=1)
+
+
+def test_o4c_extrinsic_posterior_matches_calibration_reweighting_reader(tmp_path):
+    """Verify extrinsic_posterior_samples.dat parses cleanly through calibration_reweighting.py's reader."""
+    from RIFT.ledger import extrinsic
+    import pandas as pd
+
+    key_swap = {
+        "m1": "mass_1", "m2": "mass_2", "a1x": "spin_1x", "a1y": "spin_1y", "a1z": "spin_1z",
+        "a2x": "spin_2x", "a2y": "spin_2y", "a2z": "spin_2z", "incl": "iota", "time": "geocent_time",
+        "phiorb": "phase", "p": "log_prior", "distance": "luminosity_distance",
+        "lambda1": "lambda_1", "lambda2": "lambda_2",
+    }
+    rec = [dict(ra=[1.2], dec=[-0.5], tgeo=[0.002], phiorb=[0.2], incl=[0.6], psi=[0.3], dist=[400.0], lnL_draw=[250.0])]
+    for name, grid, expect_tides in (
+        ("bbh", np.array([[36.0, 29.0, 0.0, 0.0, 0.1, 0.0, 0.0, -0.1]]), False),
+        ("bns", np.array([[1.4, 1.3, 0.0, 0.0, 0.01, 0.0, 0.0, -0.01, 400.0, 600.0]]), True),
+    ):
+        text, _, _ = extrinsic.posterior_table(
+            grid, rec, np.array([0.0]), n_out=2, rng=np.random.default_rng(7),
+            event_time=1126259462.391, n_eff=50.0,
+        )
+        p = tmp_path / f"{name}_extrinsic_posterior_samples.dat"
+        p.write_text(text)
+        # Exact loader from bin/calibration_reweighting.py:306-335
+        df = pd.DataFrame(np.genfromtxt(str(p), names=True, ndmin=1))
+        assert len(df) == 2 and "time" in df and "lnL" in df and "ps" in df
+        df = df.drop(columns=["lnL", "ps"]).rename(columns=key_swap)
+        req = {"mass_1", "mass_2", "spin_1x", "spin_1y", "spin_1z", "spin_2x", "spin_2y", "spin_2z",
+               "iota", "geocent_time", "phase", "luminosity_distance", "ra", "dec", "psi"}
+        assert req <= set(df.columns)
+        assert np.allclose(df["geocent_time"], 1126259462.393)
+        assert np.allclose(df["luminosity_distance"], 400.0)
+        if expect_tides:
+            assert {"lambda_1", "lambda_2"} <= set(df.columns)
+            assert np.allclose(df["lambda_1"], 400.0) and np.allclose(df["lambda_2"], 600.0)
