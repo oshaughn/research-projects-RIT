@@ -8,6 +8,8 @@ Development tree is rift_O4c.
     OSG for Asimov analyses. RIFT checks inputs and transfer settings
     before submission and on retries.
 
+Release is rc0.
+
 0.0.17.16
 ---------
 Development tree is rift_O4c.
