@@ -1,3 +1,13 @@
+0.0.17.17
+---------
+Development tree is rift_O4c.
+
+  - (rc0) PR 277 warns about unrecognized LALSimulation waveform arguments
+    and rejects them when ``RIFT_STRICT_LAL_WAVEFORM_ARGS=1``.
+    PR 278 adds opt-in staging of batched calibration reweighting on the
+    OSG for Asimov analyses. RIFT checks inputs and transfer settings
+    before submission and on retries.
+
 0.0.17.16
 ---------
 Development tree is rift_O4c.
