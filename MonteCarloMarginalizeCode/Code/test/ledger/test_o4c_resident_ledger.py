@@ -92,6 +92,8 @@ def test_ospool_container_manifest_and_deferred_bundle(tmp_path):
     assert "MY.TransferInput" in sub and "osdf:///igwn/rift-cuda128.sif" in sub
     assert "+POOLS                  = \"IGWN\"" in sub
     assert "GlobalMemoryMb >= 15000" in sub and "Capability >= 6.1" in sub
+    pilot_sh = open(out["wrapper"]).read()
+    assert "CUDA_PATH" in pilot_sh and "cuda_nvrtc/lib" in pilot_sh and "LD_LIBRARY_PATH" in pilot_sh
     (run_dir / "local.cache").write_text("")
     res = run_bounded(["bash", out["bundle_pre"]], cwd=str(run_dir), env={"PATH": os.environ["PATH"]},
                       text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
