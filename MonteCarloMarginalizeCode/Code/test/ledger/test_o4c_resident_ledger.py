@@ -226,12 +226,14 @@ def test_o4c_extrinsic_required_blocks_missing_or_corrupt_sidecars(tmp_path):
     hist = controller.load_history(run, run.artifacts(), rows)
     cert, tables = controller.certificate(run, hist, rows, stat)
     assert cert["stop"] is True and extrinsic.EXTRINSIC_TABLE not in tables and cert["certified"] is False
-    # Corrupt/truncated sidecar must also fail to certify
-    (run_dir / "ledger" / "extr-v02-n0001.jsonl").write_text("{not valid json\n")
-    cert2, tables2 = controller.certificate(run, hist, rows, stat)
-    assert extrinsic.EXTRINSIC_TABLE not in tables2 and cert2["certified"] is False
-    # resolve_ledger_run_args propagates --set extrinsic_required=true and refuses false
+    # Corrupt sidecar on the ACTUAL frozen version must fail closed
+    frozen_v = len(hist)
+    (run_dir / "ledger" / ("extr-v%02d-n0001.jsonl" % frozen_v)).write_text("{not valid json\n")
+    with pytest.raises(SystemExit, match="bad line"):
+        controller.certificate(run, hist, rows, stat)
+    # resolve_ledger_run_args propagates --set extrinsic_required=true and refuses false even with duplicate --set
     _, extr_toks = rundir.resolve_ledger_run_args("", add_extrinsic=True, use_osg=False, pilots=1)
     assert "--set" in extr_toks and "extrinsic_required=true" in extr_toks
     with pytest.raises(SystemExit, match="extrinsic_required=false"):
-        rundir.resolve_ledger_run_args("--set extrinsic_required=false", add_extrinsic=True, use_osg=False, pilots=1)
+        rundir.resolve_ledger_run_args("--set extrinsic_required=false --set learn_per_stream=40",
+                                       add_extrinsic=True, use_osg=False, pilots=1)

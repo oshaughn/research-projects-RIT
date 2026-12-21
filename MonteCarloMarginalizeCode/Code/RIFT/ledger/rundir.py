@@ -211,7 +211,7 @@ def resolve_ledger_run_args(raw_args="", add_extrinsic=False, use_osg=False, pil
             tokens = tokens + ["--resident-extrinsic-draws", str(int(default_extrinsic_draws))]
         else:
             _one("--resident-extrinsic-draws")
-        set_vals = parsed.get("--set", [])
+        set_vals = [v for opt, vals in _options(tokens) if opt == "--set" for v in vals]
         extr_sets = [kv.split("=", 1)[1].strip().lower() for kv in set_vals if kv.startswith("extrinsic_required=")]
         if any(v in ("0", "false", "no", "off") for v in extr_sets):
             raise SystemExit("pseudo_pipe: --add-extrinsic cannot be combined with --set extrinsic_required=false")
@@ -271,6 +271,10 @@ def write_basic_ledger_workflow(
             "--resident-cupy-tile", "--resident-sky-refit", "--resident-time-quadrature",
         }
         unknown_osg = sorted(set(parsed) - allowed_osg_opts)
+        if unknown_osg == ["--set"]:
+            osg_sets = [v for opt, vals in _options(extra_tokens) if opt == "--set" for v in vals]
+            if add_extrinsic and osg_sets and all(kv.strip().lower() in ("extrinsic_required=true", "extrinsic_required=1") for kv in osg_sets):
+                unknown_osg = []
         if unknown_osg:
             raise SystemExit(
                 "pseudo_pipe: --ledger-run --use-osg does not yet forward %s; pass supported resident options "
