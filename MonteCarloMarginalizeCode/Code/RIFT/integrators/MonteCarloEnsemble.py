@@ -163,7 +163,10 @@ class integrator:
             lnL = value_array
         else:
             lnL = np.log(value_array+regularize_log_scale) # note we can get negative infinity here
-        log_weights = self.tempering_exp*lnL + np.log(self.prior_array) - sampling_prior_array
+        # The proposal is a density, not its logarithm. Refit using the
+        # same prior/proposal correction as the importance weights.
+        log_weights = (self.tempering_exp * lnL + np.log(self.prior_array)
+                       - np.log(sampling_prior_array))
         if self.temper_log:
             log_weights =np.log(np.maximum(lnL,1e-5))   # simplest to do it this way
         for dim_group in self.gmm_dict: # iterate over grouped dimensions
