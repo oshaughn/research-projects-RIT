@@ -96,24 +96,19 @@ def box_from_cip_tokens(tokens):
     l1_range = l2_range = None
     has_tidal_opt = bool(tidal_sampled or "--lambda1-range" in seen or "--lambda2-range" in seen)
     if has_tidal_opt:
-        lam_min = float(_opt_val("--lambda-min")) if "--lambda-min" in seen else 0.0
+        lam_min = float(_opt_val("--lambda-min")) if "--lambda-min" in seen else 0.01
+        lam_max = float(_opt_val("--lambda-max")) if "--lambda-max" in seen else 4000.0
         if "--lambda1-range" in seen:
             l1_range = tuple(_pair(_opt_val("--lambda1-range")))
         elif "lambda1" in tidal_sampled:
-            if "--lambda-max" not in seen:
-                raise SystemExit("ledger run: tidal parameter lambda1 needs --lambda-max or --lambda1-range")
-            l1_range = (lam_min, float(_opt_val("--lambda-max")))
+            l1_range = (lam_min, lam_max)
         else:
             l1_range = (0.0, 0.0)
         if "--lambda2-range" in seen:
             l2_range = tuple(_pair(_opt_val("--lambda2-range")))
         elif "lambda2" in tidal_sampled:
-            if "--lambda-small-max" in seen:
-                l2_range = (lam_min, float(_opt_val("--lambda-small-max")))
-            elif "--lambda-max" in seen:
-                l2_range = (lam_min, float(_opt_val("--lambda-max")))
-            else:
-                raise SystemExit("ledger run: tidal parameter lambda2 needs --lambda-small-max, --lambda-max, or --lambda2-range")
+            l2_hi = float(_opt_val("--lambda-small-max")) if "--lambda-small-max" in seen else lam_max
+            l2_range = (lam_min, l2_hi)
         else:
             l2_range = (0.0, 0.0)
     box = Box(_pair(_opt_val("--mc-range")), _pair(_opt_val("--eta-range")), chi_max,
@@ -216,6 +211,12 @@ def resolve_ledger_run_args(raw_args="", add_extrinsic=False, use_osg=False, pil
             tokens = tokens + ["--resident-extrinsic-draws", str(int(default_extrinsic_draws))]
         else:
             _one("--resident-extrinsic-draws")
+        set_vals = parsed.get("--set", [])
+        extr_sets = [kv.split("=", 1)[1].strip().lower() for kv in set_vals if kv.startswith("extrinsic_required=")]
+        if any(v in ("0", "false", "no", "off") for v in extr_sets):
+            raise SystemExit("pseudo_pipe: --add-extrinsic cannot be combined with --set extrinsic_required=false")
+        if not use_osg and not extr_sets:
+            tokens = tokens + ["--set", "extrinsic_required=true"]
     if use_osg:
         if backend == "none":
             raise SystemExit("pseudo_pipe: --ledger-run with --use-osg requires a resident backend")
@@ -324,9 +325,39 @@ def write_basic_ledger_workflow(
         if backend != "fake":
             engine.update(engine_settings(backend, given))
         os.makedirs(ledger_dir, exist_ok=True)
-        if not os.path.exists(os.path.join(ledger_dir, "config.json")):
-            controller.write_atomic(os.path.join(ledger_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True))
-            controller.init(ledger_dir, box, header, lnl_offset=lnl_offset)
+        cfg_path = os.path.join(ledger_dir, "config.json")
+        eng_path = os.path.join(ledger_dir, "engine.json")
+        if not os.path.exists(cfg_path):
+            controller.write_atomic(eng_path, json.dumps(engine, indent=1, sort_keys=True))
+            controller.init(ledger_dir, box, header, lnl_offset=lnl_offset,
+                            extrinsic_required=bool(add_extrinsic))
+        else:
+            with open(cfg_path, "r") as f:
+                stored_cfg = json.load(f)
+            mismatches = []
+            if stored_cfg.get("box") != box.to_json():
+                mismatches.append("box")
+            if bool(stored_cfg.get("extrinsic_required", False)) != bool(add_extrinsic):
+                mismatches.append("extrinsic_required")
+            if float(stored_cfg.get("lnl_offset", 0.0)) != float(lnl_offset):
+                mismatches.append("lnl_offset")
+            if stored_cfg.get("grid_header") != list(header):
+                mismatches.append("grid_header")
+            if not os.path.exists(eng_path):
+                mismatches.append("engine.json")
+            else:
+                with open(eng_path, "r") as f:
+                    stored_eng = json.load(f)
+                check_keys = ("mode", "backend", "sky_proposal", "ile_args") + tuple(
+                    k for k in engine if k not in ("cwd", "protocol_version", "resident_command", "command"))
+                for key in dict.fromkeys(check_keys):
+                    if stored_eng.get(key) != engine.get(key):
+                        mismatches.append("engine." + key)
+            if mismatches:
+                raise SystemExit(
+                    "pseudo_pipe: existing ledger directory %s is incompatible with the requested "
+                    "configuration (%s); use a fresh run directory"
+                    % (ledger_dir, ", ".join(mismatches)))
         image = singularity_image or os.environ.get("SINGULARITY_RIFT_IMAGE") or "vanilla"
         is_igwn = (pools == "IGWN")
         out = ospool.write_submit(

@@ -63,7 +63,9 @@ def test_pilot_10col_nsbh_bundle_and_refusals(tmp_path):
         "--parameter", "cos_theta2", "--parameter", "phi1", "--parameter", "phi2",
     ]
     nsbh = rundir.box_from_cip_tokens(common + ["--input-tides", "--parameter", "lambda2", "--lambda-max", "5000"])
-    assert nsbh.has_tides and nsbh.lambda1_range == (0.0, 0.0) and nsbh.lambda2_range == (0.0, 5000.0)
+    assert nsbh.has_tides and nsbh.lambda1_range == (0.0, 0.0) and nsbh.lambda2_range == (0.01, 5000.0)
+    bns_dflt = rundir.box_from_cip_tokens(common + ["--input-tides", "--parameter", "lambda1", "--parameter", "lambda2"])
+    assert bns_dflt.has_tides and bns_dflt.lambda1_range == (0.01, 4000.0) and bns_dflt.lambda2_range == (0.01, 4000.0)
     assert not rundir.box_from_cip_tokens(common + ["--lambda-max", "5000"]).has_tides
 
 
@@ -136,6 +138,8 @@ def test_o4c_pseudo_pipe_ledger_run_with_extrinsic_and_osg(tmp_path):
     assert out1.returncode == 0, out1.stdout[-3000:]
     eng = json.load(open(run1 / "ledger" / "engine.json"))
     assert eng["backend"] == "cupy-noloop-2dsky" and eng["extrinsic_draws"] == 4
+    cfg = json.load(open(run1 / "ledger" / "config.json"))
+    assert cfg["extrinsic_required"] is True
     pilot_sub = open(run1 / "ledger" / "ospool" / "pilot.sub").read()
     assert "rift-cuda128.sif" in pilot_sub and "MY.TransferInput" in pilot_sub
     dag = open(run1 / "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag").read()
@@ -174,3 +178,60 @@ def test_o4c_time_interp_seeding_and_cupy_guards():
     if not hasattr(vgt, "DETERMINISTIC_REDUCTIONS"):
         assert status["gpu_reductions"] == "unsupported"
         assert not hasattr(vgt, "DETERMINISTIC_REDUCTIONS")
+
+
+def test_o4c_osg_resume_refuses_mismatched_config(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    ile = work / "args_ile.txt"
+    ile.write_text("--time-marginalization --vectorized --gpu --force-xpy --sampler-method AV --cache-file local.cache\n")
+    cip = work / "args_cip_list.txt"
+    cip_base = (
+        "1 --mc-range {mc} --eta-range [0.20,0.25] --chi-max 0.05 --use-precessing "
+        "--parameter mc --parameter delta_mc --parameter chi1 --parameter chi2 "
+        "--parameter cos_theta1 --parameter cos_theta2 --parameter phi1 --parameter phi2\n"
+    )
+    cip.write_text(cip_base.format(mc="[1.15,1.25]"))
+    kw = dict(ile_args_file=str(ile), prior_args_file=str(cip),
+              ile_exe=os.path.join(CODE, "bin", "integrate_likelihood_extrinsic_batchmode"),
+              use_osg=True, add_extrinsic=False, raw_args="--resident-backend fake",
+              singularity_image="vanilla")
+    rundir.write_basic_ledger_workflow(str(work), **kw)
+    rundir.write_basic_ledger_workflow(str(work), **kw)
+    cip.write_text(cip_base.format(mc="[1.15,1.35]"))
+    with pytest.raises(SystemExit, match="incompatible.*box"):
+        rundir.write_basic_ledger_workflow(str(work), **kw)
+    cip.write_text(cip_base.format(mc="[1.15,1.25]"))
+    with pytest.raises(SystemExit, match="incompatible.*extrinsic_required"):
+        rundir.write_basic_ledger_workflow(str(work), **{**kw, "add_extrinsic": True, "raw_args": ""})
+
+
+def test_o4c_extrinsic_required_blocks_missing_or_corrupt_sidecars(tmp_path):
+    from RIFT.ledger import extrinsic
+    run_dir = tmp_path / "extr_req"
+    env = dict(os.environ, PYTHONPATH=CODE, OMP_NUM_THREADS="1")
+    cmd = [
+        sys.executable, os.path.join(CODE, "bin", "rift-run"),
+        "--run-dir", str(run_dir), "--resident-backend", "fake",
+        "--mc-range", "[21.4,42.0]", "--eta-range", "[0.0454,0.25]", "--chi-max", "0.99",
+        "--set", "learn_per_stream=40", "--set", "frozen_per_stream=60",
+        "--set", "target_n_eff=80", "--set", "lnz_tol=0.2", "--set", "min_bin_n_eff=0",
+    ]
+    out = run_bounded(cmd, cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert out.returncode == 0, out.stdout[-2000:]
+    # With extrinsic_required=True and no sidecars, controller must refuse certification
+    run = controller.Run(str(run_dir))
+    run.cfg["extrinsic_required"] = True
+    rows, stat = run.ledger()
+    hist = controller.load_history(run, run.artifacts(), rows)
+    cert, tables = controller.certificate(run, hist, rows, stat)
+    assert cert["stop"] is True and extrinsic.EXTRINSIC_TABLE not in tables and cert["certified"] is False
+    # Corrupt/truncated sidecar must also fail to certify
+    (run_dir / "ledger" / "extr-v02-n0001.jsonl").write_text("{not valid json\n")
+    cert2, tables2 = controller.certificate(run, hist, rows, stat)
+    assert extrinsic.EXTRINSIC_TABLE not in tables2 and cert2["certified"] is False
+    # resolve_ledger_run_args propagates --set extrinsic_required=true and refuses false
+    _, extr_toks = rundir.resolve_ledger_run_args("", add_extrinsic=True, use_osg=False, pilots=1)
+    assert "--set" in extr_toks and "extrinsic_required=true" in extr_toks
+    with pytest.raises(SystemExit, match="extrinsic_required=false"):
+        rundir.resolve_ledger_run_args("--set extrinsic_required=false", add_extrinsic=True, use_osg=False, pilots=1)

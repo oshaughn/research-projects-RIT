@@ -45,7 +45,7 @@ DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, frozen_per_str
                 target_n_eff=1000.0, lnz_tol=0.05, k_max=0.7, chi2_max=11.3, max_frozen_per_stream=2000,
                 min_extension=64, extension_margin=1.1, extension_factor=1.5, lnl_offset=0.0,
                 n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
-                freeze_check="psi", block_a_coords="mc", min_bin_n_eff=10.0)
+                freeze_check="psi", block_a_coords="mc", min_bin_n_eff=10.0, extrinsic_required=False)
 # freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
 # "own" also requires the newest learning version's own rows to pass against that version's density,
 # an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
@@ -133,8 +133,20 @@ def init(path, box, grid_header=None, fence=None, **overrides):
     unknown = sorted(set(overrides) - set(DEFAULTS))
     if unknown:
         raise ValueError("unknown configuration keys: %s" % unknown)
+    def _coerce_cfg(default, val):
+        if isinstance(default, bool):
+            if isinstance(val, bool):
+                return val
+            s = str(val).strip().lower()
+            if s in ("1", "true", "yes", "on"):
+                return True
+            if s in ("0", "false", "no", "off"):
+                return False
+            raise ValueError("expected boolean, got %r" % (val,))
+        return type(default)(val)
+
     cfg = dict(DEFAULTS)
-    cfg.update({k: type(DEFAULTS[k])(v) for k, v in overrides.items()})
+    cfg.update({k: _coerce_cfg(DEFAULTS[k], v) for k, v in overrides.items()})
     if cfg["freeze_check"] not in FREEZE_CHECKS:
         raise ValueError("freeze_check must be one of %s, got %r" % (FREEZE_CHECKS, cfg["freeze_check"]))
     if cfg["block_a_coords"] not in BLOCK_A_COORDS:
