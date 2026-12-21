@@ -128,23 +128,24 @@ def sha256_file(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
 
+def _coerce_cfg(default, val):
+    if isinstance(default, bool):
+        if isinstance(val, bool):
+            return val
+        s = str(val).strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+        raise ValueError("expected boolean, got %r" % (val,))
+    return type(default)(val)
+
+
 def init(path, box, grid_header=None, fence=None, **overrides):
     """Write config.json.  Refuses to replace one.  `fence` is as in write_atomic."""
     unknown = sorted(set(overrides) - set(DEFAULTS))
     if unknown:
         raise ValueError("unknown configuration keys: %s" % unknown)
-    def _coerce_cfg(default, val):
-        if isinstance(default, bool):
-            if isinstance(val, bool):
-                return val
-            s = str(val).strip().lower()
-            if s in ("1", "true", "yes", "on"):
-                return True
-            if s in ("0", "false", "no", "off"):
-                return False
-            raise ValueError("expected boolean, got %r" % (val,))
-        return type(default)(val)
-
     cfg = dict(DEFAULTS)
     cfg.update({k: _coerce_cfg(DEFAULTS[k], v) for k, v in overrides.items()})
     if cfg["freeze_check"] not in FREEZE_CHECKS:
@@ -519,19 +520,18 @@ def lacks_extrinsic(run, version, pl, lnl, copied=None):
     a second try, so it is not leased again, and the final stage fails (`tick`)."""
     # Shards first: a row's sidecar line is written before the row, so a row read here has its line
     # by the time the sidecars are read, even while an engine is writing.
+    copied_set = set(copied) if copied is not None else set()
     tried = set()
-    if copied is not None:
-        copied = set(copied)
-        for f in sorted(glob.glob(run.p("ledger", "shard-*.jsonl"))):
-            if os.path.basename(f) in copied:
+    for f in sorted(glob.glob(run.p("ledger", "shard-*.jsonl"))):
+        if os.path.basename(f) in copied_set:
+            continue
+        for line in open(f).read().split("\n"):
+            try:
+                r = json.loads(line)
+            except ValueError:                      # empty, or the partial last line of a killed engine
                 continue
-            for line in open(f).read().split("\n"):
-                try:
-                    r = json.loads(line)
-                except ValueError:                      # empty, or the partial last line of a killed engine
-                    continue
-                if r.get("v") == version:
-                    tried.add((r["v"], r["s"], r["i"]))
+            if r.get("v") == version:
+                tried.add((r["v"], r["s"], r["i"]))
     side = extrinsic.read_sidecars(run.p("ledger"), version)
     return pl["ok"] & np.isfinite(lnl) & np.array(
         [(version, int(s), int(i)) not in side and (version, int(s), int(i)) not in tried

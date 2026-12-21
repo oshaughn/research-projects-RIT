@@ -379,6 +379,47 @@ def start_final(opts):
     opts.run_dir, opts.command, opts.set = opts.final_dir, "run", []
 
 
+def check_existing_config(opts):
+    """Any prior or --set option passed on a restart must match config.json; a run's prior and
+    settings are fixed at its first start."""
+    from RIFT.ledger import controller, rundir
+    cfg_path = os.path.join(opts.run_dir, "config.json")
+    with open(cfg_path, "r") as f:
+        stored = json.load(f)
+    mismatches = []
+    stored_box = stored.get("box", {})
+    if opts.prior_args_file:
+        req_box = rundir.box_from_cip_tokens(rundir.read_args_line(opts.prior_args_file))
+        if req_box.to_json() != stored_box:
+            mismatches.append("box")
+    else:
+        if opts.mc_range and list(rundir._pair(opts.mc_range)) != stored_box.get("mc_range"):
+            mismatches.append("mc_range")
+        if opts.eta_range and list(rundir._pair(opts.eta_range)) != stored_box.get("eta_range"):
+            mismatches.append("eta_range")
+        if opts.chi_max is not None and float(opts.chi_max) != stored_box.get("chi_max"):
+            mismatches.append("chi_max")
+        if opts.lambda1_range and list(rundir._pair(opts.lambda1_range)) != stored_box.get("lambda1_range"):
+            mismatches.append("lambda1_range")
+        if opts.lambda2_range and list(rundir._pair(opts.lambda2_range)) != stored_box.get("lambda2_range"):
+            mismatches.append("lambda2_range")
+    for kv in opts.set:
+        if "=" not in kv:
+            raise SystemExit("rift-run: --set expects KEY=VALUE, got %r" % (kv,))
+        k, v = kv.split("=", 1)
+        if k not in controller.DEFAULTS:
+            raise SystemExit("rift-run: unknown configuration key %r" % (k,))
+        try:
+            coerced = controller._coerce_cfg(controller.DEFAULTS[k], v)
+        except ValueError as exc:
+            raise SystemExit("rift-run: --set %s: %s" % (kv, exc))
+        if stored.get(k, controller.DEFAULTS[k]) != coerced:
+            mismatches.append(k)
+    if mismatches:
+        raise SystemExit("rift-run: %s differ from %s; a run's prior and settings are fixed at its first start"
+                         % (sorted(set(mismatches)), cfg_path))
+
+
 def start_shared(opts):
     """Create the run directory, or check this call against it, when several processes may start at
     once.  Returns (engine.json, the resident arguments of the pilot loop)."""
@@ -388,6 +429,8 @@ def start_shared(opts):
             try:
                 if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
                     first_start(opts, lock.fence)
+                else:
+                    check_existing_config(opts)
                 engine = load_engine(opts.run_dir)
                 check_resident_settings(opts, engine)
                 extra = _resident_run_kwargs(opts, engine)
@@ -453,6 +496,8 @@ def main():
                              engine_idle=opts.engine_idle, **extra)
         if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
             first_start(opts)
+        else:
+            check_existing_config(opts)
         engine = load_engine(opts.run_dir)
         check_resident_settings(opts, engine)
         extra = _resident_run_kwargs(opts, engine)
