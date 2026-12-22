@@ -311,3 +311,20 @@ def test_o4c_extrinsic_posterior_matches_calibration_reweighting_reader(tmp_path
         if expect_tides:
             assert {"lambda_1", "lambda_2"} <= set(df.columns)
             assert np.allclose(df["lambda_1"], 400.0) and np.allclose(df["lambda_2"], 600.0)
+
+
+def test_restart_validates_only_effective_settings(tmp_path, monkeypatch):
+    import runpy
+
+    cli = runpy.run_path(os.path.join(CODE, "bin", "rift-run"))
+    args = ["rift-run", "--run-dir", str(tmp_path / "restart"), "--resident-backend", "fake",
+            "--mc-range", "[21.4,42.0]", "--eta-range", "[0.0454,0.25]", "--chi-max", "0.99",
+            "--set", "learn_per_stream=invalid", "--set", "learn_per_stream=5"]
+    monkeypatch.setattr(sys, "argv", args)
+    opts = cli["parse"]()
+    cli["first_start"](opts)
+    cli["check_existing_config"](opts)
+    for last in ("invalid", "7"):
+        monkeypatch.setattr(sys, "argv", args + ["--set", "learn_per_stream=" + last])
+        with pytest.raises(SystemExit, match="learn_per_stream"):
+            cli["check_existing_config"](cli["parse"]())
