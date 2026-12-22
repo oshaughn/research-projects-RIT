@@ -190,6 +190,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--skip-reproducibility",action='store_true')
 parser.add_argument("--use-production-defaults",action='store_true',help="Use production defaults. Intended for use with tools like asimov or by nonexperts who just want something to run on a real event.  Will require manual setting of other arguments!")
 parser.add_argument("--use-subdags",action='store_true',help="Use CEPP_Alternate instead of CEPP_BasicIteration. Note this writes an adaptively-sized DAG each iteration, but doesn't otherwise optimize yet.")
+parser.add_argument("--ledger-run",action='store_true',help="Replace the iteration loop by one CuPy resident ledger run (RIFT/ledger/DESIGN_ledger_run.md): writes a BasicIteration-free DAG that runs rift-run on this run directory's ILE arguments and final CIP prior. Restricted to --ile-sampler-method AV; supports --add-extrinsic and --use-osg.")
+parser.add_argument("--ledger-run-pilots",default=1,type=int,help="Under --ledger-run, number of pilot jobs sharing the run (default 1).")
+parser.add_argument("--ledger-run-args",default="",type=str,help="Extra arguments for rift-run under --ledger-run, as one string (for example '--budget 3300 --engines 2').")
 parser.add_argument("--use-ile-subdags",action='store_true',help="Use ILE subdag system (new)")
 parser.add_argument("--bilby-ini-file",default=None,type=str,help="Pass ini file for parsing. Intended to use for calibration reweighting. Full path recommended")
 parser.add_argument("--bilby-pickle-file",default=None,type=str,help="Bilby Pickle file with event settings. Intended to use for calibration reweighting. Full path recommended")
@@ -546,6 +549,35 @@ if opts.use_osg_public:
     opts.condor_local_nonworker=True
     opts.condor_local_nonworker_igwn_prefix=False
     opts.condor_nogrid_nonworker=False
+
+if opts.ledger_run_pilots < 1 or (opts.ledger_run_pilots > 1 and not opts.ledger_run):
+    parser.error("--ledger-run-pilots must be >= 1 and requires --ledger-run")
+if opts.ledger_run:
+    if opts.ile_sampler_method != "AV":
+        parser.error("--ledger-run on rift_O4c requires --ile-sampler-method AV")
+    _ledger_bad = [
+        name for flag, name in (
+            (opts.use_subdags, "--use-subdags"),
+            (opts.use_ile_subdags, "--use-ile-subdags"),
+            (opts.internal_use_amr, "--internal-use-amr"),
+            (opts.calibration_reweighting, "--calibration-reweighting"),
+            (opts.distance_reweighting, "--distance-reweighting"),
+            (bool(opts.archive_pesummary_label), "--archive-pesummary-label"),
+            (opts.internal_ile_check_good_enough, "--internal-ile-check-good-enough"),
+        ) if flag
+    ]
+    if _ledger_bad:
+        parser.error("--ledger-run is incompatible with: " + ", ".join(_ledger_bad))
+    from RIFT.ledger import rundir as _ledger_rundir_check
+    try:
+        _ledger_tr, _ledger_ex = _ledger_rundir_check.resolve_ledger_run_args(
+            opts.ledger_run_args, add_extrinsic=bool(opts.add_extrinsic),
+            use_osg=bool(opts.use_osg), pilots=int(opts.ledger_run_pilots))
+    except SystemExit as _exc:
+        parser.error(str(_exc))
+    _ledger_rb = dict(_ledger_rundir_check._options(_ledger_ex)).get("--resident-backend", [])
+    if opts.ile_no_gpu and (opts.use_osg or opts.add_extrinsic or any(v.startswith("cupy") for v in _ledger_rb)):
+        parser.error("--ledger-run with --use-osg, --add-extrinsic, or cupy-noloop-2dsky requires GPUs (cannot combine with --ile-no-gpu)")
 
 if opts.ile_copies <=0:
     raise Exception(" Must have 1 or more ILE instances per intrinsic point")
@@ -1994,8 +2026,37 @@ if opts.use_osg_file_transfer and opts.internal_truncate_files_for_osg_file_tran
         if len(frames) < len(event_dict["IFOs"]):
             raise RuntimeError("Pipeline build failure: Problem generating truncated frames for OSG")
 
-print(cmd)
-os.system(cmd)
+if opts.ledger_run:
+    from RIFT.ledger import rundir as _ledger_rundir
+    _ile_name = getattr(opts, "ile_exe", None) or "integrate_likelihood_extrinsic_batchmode"
+    _ile_exe = shutil.which(_ile_name) or _ile_name
+    _ledger_mem = int(opts.internal_ile_request_memory or 4096)
+    _ledger_disk = opts.internal_ile_request_disk or opts.internal_general_request_disk or "8G"
+    _osg_pools = (os.environ.get("RIFT_LEDGER_OSG_POOLS")
+                  or ("IGWN" if (opts.use_osg and not opts.use_osg_public and os.environ.get("LIGO_ACCOUNTING")) else None))
+    _ledger_rundir.write_basic_ledger_workflow(
+        os.getcwd(),
+        ile_args_file="args_ile.txt",
+        prior_args_file="args_cip_list.txt",
+        ile_exe=_ile_exe,
+        pilots=int(opts.ledger_run_pilots),
+        raw_args=opts.ledger_run_args,
+        add_extrinsic=bool(opts.add_extrinsic),
+        use_osg=bool(opts.use_osg),
+        request_memory=_ledger_mem,
+        request_disk=_ledger_disk,
+        request_gpu=not opts.ile_no_gpu,
+        retries=int(getattr(opts, "general_retries", 3) or 3),
+        grid_template=None,
+        singularity_image=os.environ.get("SINGULARITY_RIFT_IMAGE"),
+        accounting_group=os.environ.get("LIGO_ACCOUNTING"),
+        accounting_group_user=os.environ.get("LIGO_USER_NAME"),
+        pools=_osg_pools,
+        flock_local=(False if _osg_pools == "IGWN" else None),
+    )
+else:
+    print(cmd)
+    os.system(cmd)
 
 if opts.internal_ile_check_good_enough:
     # Populate 'ile_check_good_enough' through all subdirectories

@@ -57,6 +57,13 @@ jobs:
         run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_pseudo_pipe_cip_neff_overrides.py
       - name: Check pseudo_pipe auto final-explode raise
         run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_pseudo_pipe_explode_jobs_last.py
+      - name: Run O4c CuPy AV resident ledger regressions
+        run: |
+          python -m pytest -q MonteCarloMarginalizeCode/Code/test/ledger/test_o4c_resident_ledger.py \
+            MonteCarloMarginalizeCode/Code/test/ledger/test_resident_engine.py::test_engine_idle_kills_hung_worker_defers_inflight_zero_strike_respawns \
+            MonteCarloMarginalizeCode/Code/test/ledger/test_resident_engine.py::test_crash_on_key_strikes_and_barren_limit \
+            MonteCarloMarginalizeCode/Code/test/ledger/test_resident_engine.py::test_redline_off_noloop_returns_exit_5 \
+            MonteCarloMarginalizeCode/Code/test/ledger/test_resident_engine.py::test_orphan_resident_worker_reaped_on_restart
       - name: Run real CIP startup and EOS validation regressions
         run: |
           python -m pytest -q \
