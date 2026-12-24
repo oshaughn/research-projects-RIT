@@ -67,6 +67,34 @@ def test_exact_flat_bilby_dependency(staged, tmp_path):
         staged._configure_staged_calibration()
 
 
+def test_rimsky_bilby_run_directory(staged, tmp_path):
+    upstream = SimpleNamespace(name="rimsky-bilby-analysis_0", category="analyses",
+                               pipeline=SimpleNamespace(name="rimsky-bilby"),
+                               meta={"rundir": str(tmp_path)}, rundir=str(tmp_path))
+    staged.production.dependencies = [upstream.name]
+    staged.production.event.productions = [upstream]
+    repo = staged.production.event.repository = Mock()
+    cal = staged.production.meta["sampler"]["likelihood"]["calibration"]
+    ini = tmp_path / "bilby_config.ini"
+    with pytest.raises(rift.PipelineException, match="bilby_config.ini"):
+        staged._configure_staged_calibration()
+    ini.write_text("data-dict=None\n")
+    staged._configure_staged_calibration()
+    assert cal.pop("bilby ini file") == str(ini.resolve())
+    repo.find_prods.assert_not_called()
+
+    override = tmp_path / "explicit.ini"
+    override.write_text("data-dict=None\n")
+    upstream.meta["ini"] = str(override)
+    staged._configure_staged_calibration()
+    assert cal.pop("bilby ini file") == str(override.resolve())
+    del upstream.meta["ini"]
+    upstream.pipeline.name = "bilby"
+    repo.find_prods.return_value = [str(override)]
+    staged._configure_staged_calibration()
+    assert cal["bilby ini file"] == str(override.resolve())
+
+
 def test_real_submit_path_and_retry(staged, tmp_path, monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "12")
     popen = Mock()

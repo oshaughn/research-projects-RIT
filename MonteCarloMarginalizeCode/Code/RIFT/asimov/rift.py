@@ -471,6 +471,10 @@ class Rift(Pipeline):
                 # Bilby uses flat INIs. Asimov's get_configuration() attempts
                 # to parse sections, so resolve the path without parsing it.
                 path = upstream.meta.get("ini")
+                if (not path and upstream.meta.get("rundir") and
+                        upstream.pipeline.name == "rimsky-bilby"):
+                    # Rimsky leaves the flat INI in the run directory.
+                    path = Path(upstream.rundir) / "bilby_config.ini"
                 if not path:
                     path, = self.production.event.repository.find_prods(
                         upstream.name, upstream.category)
