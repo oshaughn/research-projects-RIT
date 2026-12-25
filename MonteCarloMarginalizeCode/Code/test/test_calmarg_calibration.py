@@ -35,3 +35,17 @@ def test_string_detector_specific_correction_types():
 def test_missing_detector_is_rejected():
     with pytest.raises(ValueError, match="No calibration correction type"):
         correction_type_for_ifo({"H1": "data"}, "V1")
+
+
+def test_saved_spline_priors():
+    from types import SimpleNamespace
+    from RIFT.calmarg.calibration import dump_spline_priors
+
+    ifo = SimpleNamespace(name="H1", calibration_model=SimpleNamespace(n_points=4))
+    expected = {f"recalib_H1_{kind}_{i}": object()
+                for kind in ("amplitude", "phase", "frequency") for i in range(4)}
+    data = SimpleNamespace(priors_dict=dict(expected, mass_1=1, recalib_L1_phase_0=2))
+    assert dump_spline_priors(data, ifo) == expected
+    del data.priors_dict["recalib_H1_frequency_1"]
+    with pytest.raises(ValueError, match="H1"):
+        dump_spline_priors(data, ifo)

@@ -68,3 +68,19 @@ def test_invalid_envelopes(tmp_path, monkeypatch, mapping):
     with pytest.raises(ValueError):
         dag._stage_asimov_bilby_ini(source)
     assert not Path("bilby-calibration.ini").exists()
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_constant_spline_staging(tmp_path, monkeypatch, mixed):
+    monkeypatch.chdir(tmp_path)
+    envelope = tmp_path / "virgo.txt"
+    envelope.write_text("envelope")
+    mapping = f'{{"V1":"{envelope}"}}' if mixed else "None"
+    source = tmp_path / "source.ini"
+    source.write_text(f"spline-calibration-envelope-dict={mapping}\n"
+                      'spline-calibration-amplitude-uncertainty-dict={"H1":0.2}\n'
+                      'spline-calibration-phase-uncertainty-dict={"H1":0.1}\n')
+    private = Path(dag._stage_asimov_bilby_ini(source)).read_text()
+    assert 'amplitude-uncertainty-dict={"H1":0.2}' in private
+    assert 'phase-uncertainty-dict={"H1":0.1}' in private
+    assert {p.name for p in Path("cal_envelopes").iterdir()} == ({"V1.txt"} if mixed else set())

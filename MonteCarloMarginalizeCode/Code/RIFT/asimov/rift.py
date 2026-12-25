@@ -508,9 +508,6 @@ class Rift(Pipeline):
             if not frames or set(frames) != detectors:
                 raise ValueError("staged frames do not match the interferometers")
             for ifo in detectors:
-                envelope = root / "cal_envelopes" / (ifo + ".txt")
-                if envelope.resolve() != envelope or not envelope.is_file() or not envelope.stat().st_size:
-                    raise ValueError("missing staged envelope for {}".format(ifo))
                 if not bind and not (root / (ifo + "-psd.xml.gz")).stat().st_size:
                     raise ValueError("empty staged PSD for {}".format(ifo))
             ini = root / "bilby-calibration.ini"
@@ -555,9 +552,19 @@ class Rift(Pipeline):
                     raise ValueError("invalid single-job calibration outputs")
             data = ",".join("{}:{}".format(k, frames[k]) for k in sorted(frames))
             original = ini.read_text()
-            staged = {ifo + ":" + str(root / "cal_envelopes" / (ifo + ".txt")) for ifo in detectors}
-            mappings = re.findall(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*\{([^\n]*)\}$", original)
-            if len(mappings) != 1 or sorted(mappings[0].split(",")) != sorted(staged):
+            from RIFT.calmarg.calibration import constant_calibration_detectors
+            constants = constant_calibration_detectors(original)
+            mapping, = re.findall(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*(None|\{[^\n]*\})$", original)
+            entries = [] if mapping == "None" else mapping[1:-1].split(",")
+            staged = set()
+            for ifo in detectors:
+                envelope = root / "cal_envelopes" / (ifo + ".txt")
+                if ifo in constants and not any(item.startswith(ifo + ":") for item in entries):
+                    continue
+                if envelope.resolve() != envelope or not envelope.is_file() or not envelope.stat().st_size:
+                    raise ValueError("missing staged envelope for {}".format(ifo))
+                staged.add(ifo + ":" + str(envelope))
+            if sorted(entries) != sorted(staged):
                 raise ValueError("expected exactly the staged calibration envelopes")
             updated, count = re.subn(r"(?im)^[ \t]*data-dict[ \t]*=[^\n]*$",
                                      lambda _: "data-dict={ " + data + ", }", original)

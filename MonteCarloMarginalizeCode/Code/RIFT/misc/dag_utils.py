@@ -2703,12 +2703,13 @@ def _stage_asimov_bilby_ini(source):
     from pathlib import Path
 
     text = Path(source).read_text()
-    pattern = re.compile(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*(\{[^\n]*\})[ \t]*$")
+    pattern = re.compile(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*(None|\{[^\n]*\})[ \t]*$")
     entries = pattern.findall(text)
     if len(entries) != 1:
         raise ValueError("Expected one single-line spline-calibration-envelope-dict")
     envelopes = {}
-    for item in entries[0][1:-1].split(','):
+    mapping = "" if entries[0] == "None" else entries[0][1:-1]
+    for item in mapping.split(','):
         if not item.strip():
             continue
         key, value = (part.strip().strip("'\"") for part in item.split(':', 1))
@@ -2719,7 +2720,9 @@ def _stage_asimov_bilby_ini(source):
             raise ValueError("Missing or invalid calibration envelope: " + value)
         envelopes[key] = path
     if not envelopes:
-        raise ValueError("No calibration envelopes")
+        from RIFT.calmarg.calibration import constant_calibration_detectors
+        if not constant_calibration_detectors(text):
+            raise ValueError("No calibration envelopes or constant uncertainties")
 
     root = Path.cwd()
     directory = root / "cal_envelopes"
@@ -2736,7 +2739,8 @@ def _stage_asimov_bilby_ini(source):
         text += "\ndata-dict=None\n"
     private = root / "bilby-calibration.ini"
     with private.open("x") as output:
-        output.write(pattern.sub(lambda _: "spline-calibration-envelope-dict={" + ",".join(mapping) + "}", text))
+        value = "{" + ",".join(mapping) + "}" if mapping else "None"
+        output.write(pattern.sub(lambda _: "spline-calibration-envelope-dict=" + value, text))
     return str(private)
 
 

@@ -59,7 +59,7 @@ import h5py
 # TODO this should not be a hardcoded path!
 
 import RIFT.calmarg.rift_source as rift_source
-from RIFT.calmarg.calibration import correction_type_for_ifo
+from RIFT.calmarg.calibration import correction_type_for_ifo, dump_spline_priors
 
 from  bilby.core.utils import logger
 
@@ -358,8 +358,9 @@ if args.use_rift_samples:
 ifos = data.interferometers
 time_marginalization_interval = args.data_integration_window_half #args.time_marginalization_interval
 
-spline_calibration_envelope_dict = bilby_pipe.utils.convert_string_to_dict(
-                data.meta_data['command_line_args']['spline_calibration_envelope_dict'])
+spline_calibration_envelope_dict = data.meta_data['command_line_args'].get('spline_calibration_envelope_dict')
+if isinstance(spline_calibration_envelope_dict, str):
+    spline_calibration_envelope_dict = bilby_pipe.utils.convert_string_to_dict(spline_calibration_envelope_dict)
 calibration_correction_type = data.meta_data['command_line_args'].get(
     'calibration_correction_type')
 ifos_for_reweighting = deepcopy(ifos)
@@ -458,6 +459,10 @@ waveform_generator = bilby.gw.waveform_generator.WaveformGenerator(
 priors = bilby.core.prior.PriorDict()
 envelopes = {}
 for ifo in ifos_for_reweighting:
+    if ifo.name not in (spline_calibration_envelope_dict or {}):
+        # Bilby Pipe already constructed the constant-uncertainty spline.
+        priors.update(dump_spline_priors(data, ifo))
+        continue
     calibration_file_path = f'{spline_calibration_envelope_dict[ifo.name]}'
     if args.use_local_cal_files:
         calibration_file_path = './cal_envelopes/' + os.path.basename(calibration_file_path) # force local, specific name. Copied in place earlier

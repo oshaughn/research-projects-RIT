@@ -24,3 +24,35 @@ def correction_type_for_ifo(setting, ifo_name, parse_dict=None):
             f"Invalid calibration correction type for {ifo_name}: {correction_type}"
         )
     return correction_type
+
+
+def constant_calibration_detectors(text):
+    """Detectors with both positive, finite Rimsky uncertainty settings."""
+    import json
+    import math
+    import re
+
+    def detectors(kind):
+        key = f"spline-calibration-{kind}-uncertainty-dict"
+        values = re.findall(rf"(?im)^[ \t]*{key}[ \t]*=[ \t]*(.*)$", text)
+        if not values or values == ["None"]:
+            return set()
+        value, = values
+        mapping = json.loads(value)
+        if not isinstance(mapping, dict):
+            raise ValueError(f"Expected a detector mapping for {key}")
+        return {ifo for ifo, sigma in mapping.items()
+                if type(sigma) in (int, float) and math.isfinite(sigma) and sigma > 0}
+
+    return detectors("amplitude") & detectors("phase")
+
+
+def dump_spline_priors(data, ifo):
+    """Select just this detector's complete Bilby spline, never source priors."""
+    nodes = getattr(ifo.calibration_model, "n_points", 0)
+    keys = [f"recalib_{ifo.name}_{kind}_{i}"
+            for kind in ("amplitude", "phase", "frequency") for i in range(nodes)]
+    saved = getattr(data, "priors_dict", None)
+    if not keys or not saved or not all(key in saved for key in keys):
+        raise ValueError(f"Missing Bilby spline priors for {ifo.name}")
+    return {key: saved[key] for key in keys}
