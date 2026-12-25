@@ -67,6 +67,34 @@ def test_exact_flat_bilby_dependency(staged, tmp_path):
         staged._configure_staged_calibration()
 
 
+def test_rimsky_bilby_run_directory(staged, tmp_path):
+    upstream = SimpleNamespace(name="rimsky-bilby-analysis_0", category="analyses",
+                               pipeline=SimpleNamespace(name="rimsky-bilby"),
+                               meta={"rundir": str(tmp_path)}, rundir=str(tmp_path))
+    staged.production.dependencies = [upstream.name]
+    staged.production.event.productions = [upstream]
+    repo = staged.production.event.repository = Mock()
+    cal = staged.production.meta["sampler"]["likelihood"]["calibration"]
+    ini = tmp_path / "bilby_config.ini"
+    with pytest.raises(rift.PipelineException, match="bilby_config.ini"):
+        staged._configure_staged_calibration()
+    ini.write_text("data-dict=None\n")
+    staged._configure_staged_calibration()
+    assert cal.pop("bilby ini file") == str(ini.resolve())
+    repo.find_prods.assert_not_called()
+
+    override = tmp_path / "explicit.ini"
+    override.write_text("data-dict=None\n")
+    upstream.meta["ini"] = str(override)
+    staged._configure_staged_calibration()
+    assert cal.pop("bilby ini file") == str(override.resolve())
+    del upstream.meta["ini"]
+    upstream.pipeline.name = "bilby"
+    repo.find_prods.return_value = [str(override)]
+    staged._configure_staged_calibration()
+    assert cal["bilby ini file"] == str(override.resolve())
+
+
 def test_real_submit_path_and_retry(staged, tmp_path, monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "12")
     popen = Mock()
@@ -140,3 +168,37 @@ def test_dagman_rejection_without_issue_tracker(staged, monkeypatch, status, mes
     with pytest.raises(rift.PipelineException, match=message.decode()):
         staged.submit_dag()
     assert getattr(staged.production, "job_id", None) is None
+
+
+def test_constant_uncertainties_require_both_widths(staged, tmp_path):
+    ini = tmp_path / "bilby-calibration.ini"
+    (tmp_path / "cal_envelopes/H1.txt").unlink()
+    ini.write_text('data-dict=None\nspline-calibration-envelope-dict=None\n'
+                   'spline-calibration-amplitude-uncertainty-dict={"H1":0.2}\n')
+    with pytest.raises(rift.PipelineException):
+        staged._check_staged_calibration(bind=True)
+    ini.write_text(ini.read_text() + 'spline-calibration-phase-uncertainty-dict={"H1":0.1}\n')
+    staged._check_staged_calibration(bind=True)
+    staged._check_staged_calibration()
+    ini.write_text(ini.read_text().replace("0.1", "-0.1"))
+    with pytest.raises(rift.PipelineException):
+        staged._check_staged_calibration()
+
+
+def test_envelope_precedes_unused_widths(staged, tmp_path):
+    ini = tmp_path / "bilby-calibration.ini"
+    ini.write_text(ini.read_text() + "spline-calibration-amplitude-uncertainty-dict={H1:0.2}\n")
+    staged._check_staged_calibration(bind=True)
+
+
+def test_constants_only_retry_requires_transfer_directory(staged, tmp_path):
+    pytest.importorskip("bilby_pipe")
+    ini = tmp_path / "bilby-calibration.ini"
+    (tmp_path / "cal_envelopes/H1.txt").unlink()
+    ini.write_text("data-dict=None\nspline-calibration-envelope-dict=None\n"
+                   "spline-calibration-amplitude-uncertainty-dict={H1:0.2}\n"
+                   "spline-calibration-phase-uncertainty-dict={'H1':0.1}\n")
+    staged._check_staged_calibration(bind=True)
+    (tmp_path / "cal_envelopes").rmdir()
+    with pytest.raises(rift.PipelineException, match="transfer"):
+        staged._check_staged_calibration()

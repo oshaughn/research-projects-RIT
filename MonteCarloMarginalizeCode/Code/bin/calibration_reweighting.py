@@ -59,7 +59,7 @@ import h5py
 # TODO this should not be a hardcoded path!
 
 import RIFT.calmarg.rift_source as rift_source
-from RIFT.calmarg.calibration import correction_type_for_ifo
+from RIFT.calmarg.calibration import correction_type_for_ifo, dump_spline_priors, rift_log_prior
 
 from  bilby.core.utils import logger
 
@@ -281,6 +281,7 @@ if args.adaptive_calibration and args.adaptive_expected_count is not None:
 
 key_swap_dict = None
 key_swap_dict_backwards = None
+placeholder_prior = False
 
 outdir = os.path.dirname(os.path.abspath(args.posterior_sample_file))
 # make IMMEDIATELY, so we don't get held when evicted for OSG operation
@@ -304,6 +305,11 @@ if args.posterior_sample_file.split(".")[-1] == 'json':
 elif (args.posterior_sample_file.split(".")[-1] == 'txt') or (args.posterior_sample_file.split(".")[-1] == 'dat'):
     result = bilby.core.result.Result()
     result.posterior = pd.DataFrame(np.genfromtxt(args.posterior_sample_file, names=True, ndmin=1))
+    if args.use_rift_samples:
+        log_prior = rift_log_prior(result.posterior['p'], result.posterior['ps'])
+        placeholder_prior = log_prior is None
+        # Bilby subtracts identical prior terms for likelihood-only reweighting.
+        result.posterior['p'] = 0.0 if placeholder_prior else log_prior
     if start_index is not None:
         if start_index >= len(result.posterior):
             print(" Stopping : no work after end of file")
@@ -317,7 +323,6 @@ elif (args.posterior_sample_file.split(".")[-1] == 'txt') or (args.posterior_sam
     if args.use_rift_samples:
         rift_time_samples = np.array(result.posterior['time']) # save copy of original samples
         result.posterior  = result.posterior.drop(columns=['lnL','ps'])
-        result.posterior['p'] = np.log(result.posterior['p'])  # not sure if used, but if so define correctly
         # The key_sap_dict does not have an 'eccentricity' key since both RIFT and Bilby use "eccentricity" as the key.
         # DO NOT ADD THIS TO THE key_swap_dict; THIS WILL CAUSE AN ERROR USING ECCENTRIC WAVEFORMS
         if args.use_eccentricity:
@@ -358,8 +363,9 @@ if args.use_rift_samples:
 ifos = data.interferometers
 time_marginalization_interval = args.data_integration_window_half #args.time_marginalization_interval
 
-spline_calibration_envelope_dict = bilby_pipe.utils.convert_string_to_dict(
-                data.meta_data['command_line_args']['spline_calibration_envelope_dict'])
+spline_calibration_envelope_dict = data.meta_data['command_line_args'].get('spline_calibration_envelope_dict')
+if isinstance(spline_calibration_envelope_dict, str):
+    spline_calibration_envelope_dict = bilby_pipe.utils.convert_string_to_dict(spline_calibration_envelope_dict)
 calibration_correction_type = data.meta_data['command_line_args'].get(
     'calibration_correction_type')
 ifos_for_reweighting = deepcopy(ifos)
@@ -458,6 +464,10 @@ waveform_generator = bilby.gw.waveform_generator.WaveformGenerator(
 priors = bilby.core.prior.PriorDict()
 envelopes = {}
 for ifo in ifos_for_reweighting:
+    if ifo.name not in (spline_calibration_envelope_dict or {}):
+        # Bilby Pipe already constructed the constant-uncertainty spline.
+        priors.update(dump_spline_priors(data, ifo))
+        continue
     calibration_file_path = f'{spline_calibration_envelope_dict[ifo.name]}'
     if args.use_local_cal_files:
         calibration_file_path = './cal_envelopes/' + os.path.basename(calibration_file_path) # force local, specific name. Copied in place earlier
@@ -467,8 +477,8 @@ for ifo in ifos_for_reweighting:
         if os.path.isfile(staged):
             calibration_file_path = staged
     ifo_calibration_priors = bilby.gw.prior.CalibrationPriorDict.from_envelope_file(
-        calibration_file_path, ifo.minimum_frequency, ifo.maximum_frequency, 10,
-        ifo.name, correction_type=correction_type_for_ifo(
+        calibration_file_path, ifo.minimum_frequency, ifo.maximum_frequency,
+        getattr(ifo.calibration_model, "n_points", 10), ifo.name, correction_type=correction_type_for_ifo(
             calibration_correction_type, ifo.name,
             parse_dict=bilby_pipe.utils.convert_string_to_dict))
 
@@ -737,4 +747,6 @@ if args.dump_cal_realization:
 
 
 if (start_index == None) and (end_index == None):
+    if placeholder_prior:
+        result_reweighted.posterior.drop(columns=["log_prior"], errors="ignore", inplace=True)
     result_reweighted.save_posterior_samples(filename=outdir+'/reweighted_posterior_samples.dat', outdir=outdir)

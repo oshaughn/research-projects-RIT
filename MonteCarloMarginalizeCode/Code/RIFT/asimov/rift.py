@@ -471,6 +471,10 @@ class Rift(Pipeline):
                 # Bilby uses flat INIs. Asimov's get_configuration() attempts
                 # to parse sections, so resolve the path without parsing it.
                 path = upstream.meta.get("ini")
+                if (not path and upstream.meta.get("rundir") and
+                        upstream.pipeline.name == "rimsky-bilby"):
+                    # Rimsky leaves the flat INI in the run directory.
+                    path = Path(upstream.rundir) / "bilby_config.ini"
                 if not path:
                     path, = self.production.event.repository.find_prods(
                         upstream.name, upstream.category)
@@ -504,9 +508,6 @@ class Rift(Pipeline):
             if not frames or set(frames) != detectors:
                 raise ValueError("staged frames do not match the interferometers")
             for ifo in detectors:
-                envelope = root / "cal_envelopes" / (ifo + ".txt")
-                if envelope.resolve() != envelope or not envelope.is_file() or not envelope.stat().st_size:
-                    raise ValueError("missing staged envelope for {}".format(ifo))
                 if not bind and not (root / (ifo + "-psd.xml.gz")).stat().st_size:
                     raise ValueError("empty staged PSD for {}".format(ifo))
             ini = root / "bilby-calibration.ini"
@@ -526,7 +527,8 @@ class Rift(Pipeline):
             transfers = [Path(item.strip()) for item in field("transfer_input_files").split(",")]
             inputs = {item.name for item in transfers}
             envelopes = [item for item in transfers if item.name == "cal_envelopes"]
-            if len(envelopes) != 1 or (root / envelopes[0]).resolve() != root / "cal_envelopes":
+            if (len(envelopes) != 1 or not (root / envelopes[0]).is_dir()
+                    or (root / envelopes[0]).resolve() != root / "cal_envelopes"):
                 raise ValueError("incorrect calibration envelope transfer")
             expected = {"cal_envelopes", "calmarg_data_dump.pickle", "extrinsic_posterior_samples.dat"}
             if (not expected.issubset(inputs) or field("should_transfer_files").upper() != "YES"
@@ -551,9 +553,20 @@ class Rift(Pipeline):
                     raise ValueError("invalid single-job calibration outputs")
             data = ",".join("{}:{}".format(k, frames[k]) for k in sorted(frames))
             original = ini.read_text()
-            staged = {ifo + ":" + str(root / "cal_envelopes" / (ifo + ".txt")) for ifo in detectors}
-            mappings = re.findall(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*\{([^\n]*)\}$", original)
-            if len(mappings) != 1 or sorted(mappings[0].split(",")) != sorted(staged):
+            from RIFT.calmarg.calibration import constant_calibration_detectors
+            mapping, = re.findall(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*(None|\{[^\n]*\})$", original)
+            entries = [] if mapping == "None" else mapping[1:-1].split(",")
+            mapped = {item.partition(":")[0] for item in entries}
+            missing = detectors - mapped
+            if missing and not missing <= constant_calibration_detectors(original):
+                raise ValueError("missing staged envelope or constant uncertainties")
+            staged = set()
+            for ifo in detectors & mapped:
+                envelope = root / "cal_envelopes" / (ifo + ".txt")
+                if envelope.resolve() != envelope or not envelope.is_file() or not envelope.stat().st_size:
+                    raise ValueError("missing staged envelope for {}".format(ifo))
+                staged.add(ifo + ":" + str(envelope))
+            if sorted(entries) != sorted(staged):
                 raise ValueError("expected exactly the staged calibration envelopes")
             updated, count = re.subn(r"(?im)^[ \t]*data-dict[ \t]*=[^\n]*$",
                                      lambda _: "data-dict={ " + data + ", }", original)
