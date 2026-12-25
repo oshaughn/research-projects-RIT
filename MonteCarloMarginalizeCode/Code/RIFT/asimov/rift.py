@@ -527,7 +527,8 @@ class Rift(Pipeline):
             transfers = [Path(item.strip()) for item in field("transfer_input_files").split(",")]
             inputs = {item.name for item in transfers}
             envelopes = [item for item in transfers if item.name == "cal_envelopes"]
-            if len(envelopes) != 1 or (root / envelopes[0]).resolve() != root / "cal_envelopes":
+            if (len(envelopes) != 1 or not (root / envelopes[0]).is_dir()
+                    or (root / envelopes[0]).resolve() != root / "cal_envelopes"):
                 raise ValueError("incorrect calibration envelope transfer")
             expected = {"cal_envelopes", "calmarg_data_dump.pickle", "extrinsic_posterior_samples.dat"}
             if (not expected.issubset(inputs) or field("should_transfer_files").upper() != "YES"
@@ -553,14 +554,15 @@ class Rift(Pipeline):
             data = ",".join("{}:{}".format(k, frames[k]) for k in sorted(frames))
             original = ini.read_text()
             from RIFT.calmarg.calibration import constant_calibration_detectors
-            constants = constant_calibration_detectors(original)
             mapping, = re.findall(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*(None|\{[^\n]*\})$", original)
             entries = [] if mapping == "None" else mapping[1:-1].split(",")
+            mapped = {item.partition(":")[0] for item in entries}
+            missing = detectors - mapped
+            if missing and not missing <= constant_calibration_detectors(original):
+                raise ValueError("missing staged envelope or constant uncertainties")
             staged = set()
-            for ifo in detectors:
+            for ifo in detectors & mapped:
                 envelope = root / "cal_envelopes" / (ifo + ".txt")
-                if ifo in constants and not any(item.startswith(ifo + ":") for item in entries):
-                    continue
                 if envelope.resolve() != envelope or not envelope.is_file() or not envelope.stat().st_size:
                     raise ValueError("missing staged envelope for {}".format(ifo))
                 staged.add(ifo + ":" + str(envelope))
